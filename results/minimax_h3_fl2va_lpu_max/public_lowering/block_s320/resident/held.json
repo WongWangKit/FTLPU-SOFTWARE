@@ -1,0 +1,401 @@
+{
+  "program": "e9638e35d4e0242b78925c0e5161616fffabad93c642d7818a2097673f3a4604",
+  "source": "78f66a9a6b1d76e91cacd0ad38c53d7d31140844bf001e5a213331ec2865ecfe",
+  "actual": "f240bb7fbd154518973022f513fee24f0e3fce05e4cd8e195f606976ea997565",
+  "pages": 64,
+  "net_ticks": 157558,
+  "math_queues": {
+    "16": 53,
+    "12": 9,
+    "8": 2
+  },
+  "weights_commands": 6348,
+  "weights_issues": 500480,
+  "activation_commands": 1638,
+  "activation_issues": 524160,
+  "reuse_comparisons": 18546,
+  "minimum_separations": {
+    "queue_equal_skew": 12,
+    "mxm_arrival": 12,
+    "return_or_change_skew": 93,
+    "queue_change_skew": 536
+  },
+  "tails": [
+    {
+      "binding": 5,
+      "stop": 1943,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 3,
+      "comparisons": 412,
+      "waited": 527
+    },
+    {
+      "binding": 7,
+      "stop": 3894,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 344,
+      "waited": 154
+    },
+    {
+      "binding": 11,
+      "stop": 5523,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 859
+    },
+    {
+      "binding": 12,
+      "stop": 7474,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 714
+    },
+    {
+      "binding": 14,
+      "stop": 9441,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 28,
+      "comparisons": 344,
+      "waited": 127
+    },
+    {
+      "binding": 15,
+      "stop": 11070,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 838
+    },
+    {
+      "binding": 16,
+      "stop": 13021,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 507
+    },
+    {
+      "binding": 18,
+      "stop": 14985,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 25,
+      "comparisons": 344,
+      "waited": 146
+    },
+    {
+      "binding": 20,
+      "stop": 19281,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 523
+    },
+    {
+      "binding": 21,
+      "stop": 21247,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 27,
+      "comparisons": 344,
+      "waited": 125
+    },
+    {
+      "binding": 23,
+      "stop": 25491,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 723
+    },
+    {
+      "binding": 24,
+      "stop": 27456,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 26,
+      "comparisons": 344,
+      "waited": 169
+    },
+    {
+      "binding": 25,
+      "stop": 29096,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 23,
+      "comparisons": 412,
+      "waited": 823
+    },
+    {
+      "binding": 26,
+      "stop": 31080,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 45,
+      "comparisons": 412,
+      "waited": 482
+    },
+    {
+      "binding": 27,
+      "stop": 33045,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 26,
+      "comparisons": 344,
+      "waited": 304
+    },
+    {
+      "binding": 29,
+      "stop": 36941,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 528
+    },
+    {
+      "binding": 30,
+      "stop": 38906,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 26,
+      "comparisons": 344,
+      "waited": 144
+    },
+    {
+      "binding": 32,
+      "stop": 42802,
+      "read_tail_commands": 16,
+      "min_after_last_issue": 12,
+      "comparisons": 316,
+      "waited": 2159
+    },
+    {
+      "binding": 34,
+      "stop": 46442,
+      "read_tail_commands": 16,
+      "min_after_last_issue": 12,
+      "comparisons": 316,
+      "waited": 2386
+    },
+    {
+      "binding": 35,
+      "stop": 48393,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 514
+    },
+    {
+      "binding": 36,
+      "stop": 50356,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 24,
+      "comparisons": 364,
+      "waited": 140
+    },
+    {
+      "binding": 38,
+      "stop": 54264,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 689
+    },
+    {
+      "binding": 39,
+      "stop": 56230,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 27,
+      "comparisons": 354,
+      "waited": 157
+    },
+    {
+      "binding": 40,
+      "stop": 57859,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 838
+    },
+    {
+      "binding": 41,
+      "stop": 59810,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 522
+    },
+    {
+      "binding": 42,
+      "stop": 61778,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 29,
+      "comparisons": 344,
+      "waited": 174
+    },
+    {
+      "binding": 43,
+      "stop": 63408,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 13,
+      "comparisons": 328,
+      "waited": 1064
+    },
+    {
+      "binding": 45,
+      "stop": 67404,
+      "read_tail_commands": 12,
+      "min_after_last_issue": 54,
+      "comparisons": 192,
+      "waited": 976
+    },
+    {
+      "binding": 46,
+      "stop": 69039,
+      "read_tail_commands": 16,
+      "min_after_last_issue": 18,
+      "comparisons": 316,
+      "waited": 2161
+    },
+    {
+      "binding": 47,
+      "stop": 70990,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 565
+    },
+    {
+      "binding": 48,
+      "stop": 72955,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 26,
+      "comparisons": 348,
+      "waited": 251
+    },
+    {
+      "binding": 49,
+      "stop": 74604,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 32,
+      "comparisons": 412,
+      "waited": 2281
+    },
+    {
+      "binding": 50,
+      "stop": 76555,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 512
+    },
+    {
+      "binding": 52,
+      "stop": 80241,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 37,
+      "comparisons": 414,
+      "waited": 798
+    },
+    {
+      "binding": 53,
+      "stop": 82192,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 517
+    },
+    {
+      "binding": 55,
+      "stop": 85870,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 829
+    },
+    {
+      "binding": 56,
+      "stop": 87821,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 412,
+      "waited": 532
+    },
+    {
+      "binding": 57,
+      "stop": 89780,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 20,
+      "comparisons": 346,
+      "waited": 155
+    },
+    {
+      "binding": 58,
+      "stop": 91415,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 18,
+      "comparisons": 412,
+      "waited": 1036
+    },
+    {
+      "binding": 60,
+      "stop": 95364,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 344,
+      "waited": 152
+    },
+    {
+      "binding": 62,
+      "stop": 99054,
+      "read_tail_commands": 16,
+      "min_after_last_issue": 40,
+      "comparisons": 328,
+      "waited": 492
+    },
+    {
+      "binding": 65,
+      "stop": 121739,
+      "read_tail_commands": 4,
+      "min_after_last_issue": 41,
+      "comparisons": 82,
+      "waited": 3954
+    },
+    {
+      "binding": 69,
+      "stop": 138971,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 1,
+      "comparisons": 770,
+      "waited": 910
+    },
+    {
+      "binding": 70,
+      "stop": 142540,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 770,
+      "waited": 1007
+    },
+    {
+      "binding": 71,
+      "stop": 146109,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 390,
+      "waited": 0
+    },
+    {
+      "binding": 72,
+      "stop": 149677,
+      "read_tail_commands": 10,
+      "min_after_last_issue": 12,
+      "comparisons": 410,
+      "waited": 1291
+    },
+    {
+      "binding": 73,
+      "stop": 153561,
+      "read_tail_commands": 20,
+      "min_after_last_issue": 12,
+      "comparisons": 754,
+      "waited": 660
+    }
+  ]
+}

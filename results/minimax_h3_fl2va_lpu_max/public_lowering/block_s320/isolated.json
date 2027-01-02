@@ -1,0 +1,52 @@
+{
+  "feed": "native CPU inputs to each W8 projection, original Diffusers residuals",
+  "local_native_vs_torch_w8": {
+    "msa": {
+      "count": 1720320,
+      "max_abs": 0.015625,
+      "relative_l2": 4.926154349012092e-05,
+      "exact_mismatches": 53,
+      "outside": 17
+    },
+    "attention": {
+      "count": 1720320,
+      "max_abs": 2.0,
+      "relative_l2": 0.0019728737516558695,
+      "exact_mismatches": 798637,
+      "outside": 267475
+    },
+    "res1": {
+      "count": 1720320,
+      "max_abs": 0.0,
+      "relative_l2": 0.0,
+      "exact_mismatches": 0,
+      "outside": 0
+    },
+    "mlp": {
+      "count": 1720320,
+      "max_abs": 0.001953125,
+      "relative_l2": 2.1644705604120307e-05,
+      "exact_mismatches": 16,
+      "outside": 7
+    },
+    "ffn": {
+      "count": 1720320,
+      "max_abs": 2.0,
+      "relative_l2": 0.00018259496923500698,
+      "exact_mismatches": 17761,
+      "outside": 1829
+    },
+    "res2": {
+      "count": 1720320,
+      "max_abs": 0.0,
+      "relative_l2": 0.0,
+      "exact_mismatches": 0,
+      "outside": 0
+    }
+  },
+  "changed_elements_if_rounding_removed": {
+    "res1_skip_product_round": 243221,
+    "res1_skip_O_round": 146208,
+    "res2_skip_product_round": 194423
+  }
+}

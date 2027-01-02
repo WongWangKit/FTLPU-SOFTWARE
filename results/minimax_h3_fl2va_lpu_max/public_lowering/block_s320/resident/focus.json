@@ -1,0 +1,39 @@
+{
+  "pipeline_sha256": "31e21d32b74f340f182302d3271c0ef78a9b55d3ed0f2081c72a13cf136ae05b",
+  "windows": {
+    "attention": {
+      "label": "QKV → O",
+      "start": 161472,
+      "end": 180537,
+      "cycles": 19065,
+      "net": 14518,
+      "pure_wait": 4547,
+      "idle_net": 1029,
+      "simultaneous": 6634,
+      "mxm_slots": 16512,
+      "vxm_slots": 80314,
+      "idle_with_sxm": 513,
+      "mxm_total": 0.21652242328874902,
+      "mxm_net": 0.2843366854938697,
+      "vxm_total": 0.26329006031995805,
+      "vxm_net": 0.345751825320292
+    },
+    "ffn": {
+      "label": "W1 ↔ W2",
+      "start": 302802,
+      "end": 478623,
+      "cycles": 175821,
+      "net": 134116,
+      "pure_wait": 41705,
+      "idle_net": 932,
+      "simultaneous": 10880,
+      "mxm_slots": 532480,
+      "vxm_slots": 71680,
+      "idle_with_sxm": 0,
+      "mxm_total": 0.7571336757270178,
+      "mxm_net": 0.9925735930090369,
+      "vxm_total": 0.0254804602408131,
+      "vxm_net": 0.03340391899549643
+    }
+  }
+}

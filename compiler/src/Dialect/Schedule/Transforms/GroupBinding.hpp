@@ -16,6 +16,9 @@ struct Access {
     bool longRelay{};
     unsigned owner{};
     Time offset{};
+    // A direct FIFO return occupies the input port for duration cycles,
+    // of which fifoRows are consumed. It has no MEM queue or movable launch.
+    Time fifoRows{};
     // For delay3 the read progresses by three cycles per SL, whereas
     // the returning vector result advances by one.
     Time injectionEnd() const {
@@ -147,6 +150,14 @@ struct Calendar {
     // decoder separately during --verify-icu-issues.
     static constexpr Time refill=hw::kIcuFetchLatencyCycles+
         hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles;
+    void fifoInput(unsigned side,unsigned stream,Time arrival,Time rows,Time width) {
+        if (side>=2 || stream<32 || stream>=64 || rows<=0 || rows>width || arrival<0)
+            throw std::invalid_argument("NVX3 invalid direct FIFO input");
+        Access a{arrival,width,side,0,0,stream,true,0};
+        a.fifoRows=rows;
+        mem.push_back(a);
+    }
+
     void bind(unsigned id,Frame &f) {
         const auto count=f.cmd.resident.count;
         if (f.cmd.resident.interval!=1 || !f.cmd.columns)
@@ -165,13 +176,26 @@ struct Calendar {
         f.duration=p.last(count,1)+hw::kTileRows+1;
         f.delta=shift;
         auto assign=[&](bool read,unsigned pair,unsigned width,Time prev,Time next,Time rows) {
+            bool fifo=false;
             for (unsigned b=0;b<width;++b) {
-                auto &accesses=ports.at({read,read?pair/16:pair/8,
-                                          (read?32u:0u)+2*(pair%(read?16u:8u))+b});
+                const Port key{read,read?pair/16:pair/8,
+                               (read?32u:0u)+2*(pair%(read?16u:8u))+b};
+                const auto port=ports.find(key);
+                if (port==ports.end()) throw std::invalid_argument("NVX3 unbound stream port");
+                const auto &accesses=port->second;
                 for (Time r=0;r<rows;) {
                     auto pos=accesses.find(f.start+prev+r);
                     if (pos==accesses.end()) throw std::invalid_argument("NVX3 unbound stream byte");
                     auto &m=mem[pos->second];
+                    if (b==0 && !r) fifo=m.fifoRows!=0;
+                    if (fifo!=(m.fifoRows!=0)) throw std::invalid_argument("NVX3 split FIFO port");
+                    if (m.fifoRows) {
+                        if (m.owner || r || !read || width!=2 || m.fifoRows!=rows)
+                            throw std::invalid_argument("NVX3 mismatched FIFO return");
+                        m.owner=id;
+                        m.offset=next-prev;
+                        break;
+                    }
                     if (m.owner || r+m.duration>rows) throw std::invalid_argument("NVX3 overlapping MEM domain");
                     m.owner=id;
                     m.offset=next-prev;
@@ -260,6 +284,7 @@ struct Calendar {
             // overwritten value, or other live SR driver may be crossed.
             for (auto i:byFrame[k+1]) {
                 auto &m=mem[i];
+                if (m.fifoRows) { fits=false; break; }
                 auto &q=queues.at({m.side,m.slice,m.bank});
                 auto before=q.lower_bound(m.at-b.delta-m.offset);
                 if (before!=q.begin()) {
@@ -298,8 +323,12 @@ struct Calendar {
     void schedule() {
         for (unsigned i=0;i<mem.size();++i) {
             auto &m=mem[i];
-            queues[{m.side,m.slice,m.bank}][m.at]=i;
-            ports[{m.read,m.side,m.stream}][m.edge()]=i;
+            if (!m.fifoRows) queues[{m.side,m.slice,m.bank}][m.at]=i;
+            auto &q=ports[{m.read,m.side,m.stream}];
+            auto at=q.find(m.edge());
+            if (at!=q.end() && (m.fifoRows || mem[at->second].fifoRows))
+                throw std::invalid_argument("NVX3 duplicate FIFO driver");
+            q[m.edge()]=i;
         }
         struct Edge {unsigned a,b; Time lag;};
         std::vector<Edge> edges;
@@ -307,6 +336,12 @@ struct Calendar {
             auto &f=frames[i];
             bind(i+1,f);
             if (i) edges.push_back({i,i+1,frames[i-1].start+frames[i-1].duration-f.start});
+        }
+        // Both bounds pin the command to the already scheduled FIFO beat.
+        for (const auto &m:mem) if (m.fifoRows) {
+            if (!m.owner) throw std::invalid_argument("NVX3 unused FIFO return");
+            edges.push_back({0,m.owner,-m.offset});
+            edges.push_back({m.owner,0,m.offset});
         }
         auto constraints=[&](auto &lists,Time margin) {
             for (auto &[key,q]:lists) {
@@ -316,6 +351,8 @@ struct Calendar {
                     auto &a=mem[k->second], &b=mem[j->second];
                     if (!a.owner && !b.owner) continue;
                     Time slack=j->first-k->first-a.duration;
+                    if (slack<0 && (a.fifoRows || b.fifoRows))
+                        throw std::invalid_argument("NVX3 overlapping FIFO return");
                     auto lag=a.offset-b.offset-std::max<Time>(0,slack-margin);
                     edges.push_back({a.owner,b.owner,lag});
                 }

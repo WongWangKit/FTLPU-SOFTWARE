@@ -1,0 +1,135 @@
+{
+  "measured": "31e21d32b74f340f182302d3271c0ef78a9b55d3ed0f2081c72a13cf136ae05b",
+  "packages": {
+    "msa": {
+      "macros": {
+        "Write": 256,
+        "Read": 358,
+        "WriteTap": 4
+      },
+      "issues": {
+        "Write": 23224,
+        "Read": 63452,
+        "WriteTap": 1280
+      },
+      "retained_input_rows": 10880,
+      "resident_bindings": 0,
+      "imported_physical_rows": 0,
+      "read_before_write": 0,
+      "byte_planes": 0,
+      "read_by_producer": {},
+      "protected_rows": 0,
+      "produced_physical_rows": 21760,
+      "last_writer": 6848
+    },
+    "attention": {
+      "macros": {
+        "Write": 4994,
+        "Read": 17522,
+        "WriteTap": 222
+      },
+      "issues": {
+        "Write": 543904,
+        "Read": 1945080,
+        "WriteTap": 56832
+      },
+      "retained_input_rows": 10880,
+      "resident_bindings": 3,
+      "imported_physical_rows": 21760,
+      "read_before_write": 21760,
+      "byte_planes": 10880,
+      "read_by_producer": {
+        "msa": 21760
+      },
+      "protected_rows": 0,
+      "produced_physical_rows": 21760,
+      "last_writer": 157538
+    },
+    "res1": {
+      "macros": {
+        "Write": 68,
+        "Read": 170
+      },
+      "issues": {
+        "Write": 21760,
+        "Read": 43520
+      },
+      "retained_input_rows": 10880,
+      "resident_bindings": 17,
+      "imported_physical_rows": 21760,
+      "read_before_write": 21760,
+      "byte_planes": 21760,
+      "read_by_producer": {
+        "attention": 21760
+      },
+      "protected_rows": 0,
+      "produced_physical_rows": 21760,
+      "last_writer": 1887
+    },
+    "mlp": {
+      "macros": {
+        "Read": 358,
+        "Write": 256,
+        "WriteTap": 4
+      },
+      "issues": {
+        "Read": 63452,
+        "Write": 23224,
+        "WriteTap": 1280
+      },
+      "resident_bindings": 17,
+      "imported_physical_rows": 21760,
+      "read_before_write": 16000,
+      "byte_planes": 10880,
+      "read_by_producer": {
+        "res1": 16000
+      },
+      "protected_rows": 21760,
+      "produced_physical_rows": 21760,
+      "last_writer": 6857
+    },
+    "ffn": {
+      "macros": {
+        "Write": 1540,
+        "Read": 17550,
+        "WriteTap": 4
+      },
+      "issues": {
+        "Write": 214400,
+        "Read": 1673390,
+        "WriteTap": 1280
+      },
+      "resident_bindings": 3,
+      "imported_physical_rows": 21760,
+      "read_before_write": 21760,
+      "byte_planes": 10880,
+      "read_by_producer": {
+        "mlp": 21760
+      },
+      "protected_rows": 21760,
+      "produced_physical_rows": 10880,
+      "last_writer": 187311
+    },
+    "res2": {
+      "macros": {
+        "Read": 442,
+        "Write": 272
+      },
+      "issues": {
+        "Read": 32640,
+        "Write": 21760
+      },
+      "resident_bindings": 136,
+      "imported_physical_rows": 32640,
+      "read_before_write": 21760,
+      "byte_planes": 21760,
+      "read_by_producer": {
+        "res1": 10880,
+        "ffn": 10880
+      },
+      "protected_rows": 0,
+      "produced_physical_rows": 10880,
+      "last_writer": 2190
+    }
+  }
+}

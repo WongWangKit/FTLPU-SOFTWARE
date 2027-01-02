@@ -1,0 +1,829 @@
+{
+  "variants": {
+    "pinned": {
+      "total": {
+        "cycles": 557374,
+        "mxm": 0.5651357975075981,
+        "vxm": 0.0566928579373993,
+        "mac": 0.546562990021063
+      },
+      "net": {
+        "cycles": 369504,
+        "mxm": 0.8524725036806097,
+        "vxm": 0.08551768045812765,
+        "mac": 0.8244565688057504
+      },
+      "mxm_slots": 1259968,
+      "vxm_slots": 505586,
+      "frames": 676,
+      "logical_mac": 124780544000,
+      "first_input": 10303,
+      "all_host_input": 36416,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": 151454,
+      "diagnostic_readback": 35094,
+      "net_idle": 19250,
+      "simultaneous": 75546,
+      "execution": {
+        "runner": "34da36ec409fcef4a2517a1fde2d2a2230b7b645144823942c755100ab74dc98",
+        "exporter": "93bf138dfee8ba8b643f01ed253eaf1053dab3fe652c0453a27d12054d795dce",
+        "manifest": "79324a42bfb26e6ba977ac9169bd83daf159edf9f8438da595e64c093eab7351",
+        "launch": "/home/hjhuang/timesintelli/h3-block-1229-leases/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
+      },
+      "pipeline_sha256": "15bafcb229a384fa11b7d1f4f67a1977a1102deef16f88bf8f3f16e358a13644",
+      "icu_index_sha256": "f23dc4a7c950c72042ed36f0fa8722eb353d72a0a8f6832d77e230cd28800a07",
+      "summary_sha256": "7a14f91f285fef1d8bdfcbf1e0f0e72a9d802525167189882d99059ca27ea834",
+      "wall": {
+        "start": "2026-12-29T15:43:52Z",
+        "finish": "2026-12-29T17:55:55Z",
+        "seconds": 7923
+      },
+      "intermediate": "sram",
+      "diagnostic_wall": {
+        "start": "2026-12-29T15:43:52Z",
+        "finish": "2026-12-29T18:03:19Z",
+        "seconds": 8367
+      },
+      "net_breakdown": {
+        "msa": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 23296,
+            "idle_sxm_and_command": 1732,
+            "idle_sxm_alone": 5856,
+            "idle_command_alone": 2280,
+            "idle_other": 1104
+          },
+          "ticks_by_active_mxm": [
+            8567,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 8567,
+          "simultaneous": 0,
+          "net_idle": 2743,
+          "vxm_active": 5824,
+          "transfer": 10303,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "a8e106114ebfece112825c35eec0935c902260c0b793d73cb80bf872dd8742e6",
+          "frames": 24,
+          "aliases": 0,
+          "native": "45847a38ae3d5de8bd982bead33ab5ed7bac4e5fb944551c0b0c86b2e3d2bd87",
+          "task": "5ef4c2a86006b8933bb76fab55c9d57a7b330290d7df14e5080ca9f252b07680"
+        },
+        "attention": {
+          "mxm_lanes": {
+            "mxm_busy": 525568,
+            "mxm_1_to_3_unused": 58716,
+            "vxm_alone": 15652,
+            "idle_sxm_and_command": 3520,
+            "idle_sxm_alone": 11832,
+            "idle_command_alone": 2352,
+            "idle_other": 23204
+          },
+          "ticks_by_active_mxm": [
+            14140,
+            11697,
+            6079,
+            11467,
+            116828
+          ],
+          "net": 160211,
+          "simultaneous": 57682,
+          "net_idle": 10227,
+          "vxm_active": 61595,
+          "transfer": 6191,
+          "pure_wait": 88852,
+          "store": 0,
+          "trace": "7214adb31685efbf123c5b3ebcba4ec21986b93c25c68bd917059cfbf2d77998",
+          "frames": 534,
+          "aliases": 3,
+          "native": "4ebf3347643428a8e8443b920c7da64fde00071e76f51a04c4c10c690edd29e1",
+          "task": "840787ae357537fab13123d3e86fdd1630d26a052fc252a1e5b9aea583802722"
+        },
+        "res1": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 6504,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 800,
+            "idle_other": 496
+          },
+          "ticks_by_active_mxm": [
+            1950,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 1950,
+          "simultaneous": 0,
+          "net_idle": 324,
+          "vxm_active": 1626,
+          "transfer": 10459,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "5c0b8cb36818338ccedf0ed4e0437bf73d8f7b2f68532ec1c265990862def354",
+          "frames": 5,
+          "aliases": 17,
+          "native": "ab5a99a1c5d956daf5d74dc1184a913ec76d0ab87cd825d101e15de9b10e97af",
+          "task": "0a21bc80854e070f432b45b5fdb331ede70573887d885861cd002d63ea88066b"
+        },
+        "mlp": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 23304,
+            "idle_sxm_and_command": 1580,
+            "idle_sxm_alone": 7136,
+            "idle_command_alone": 2448,
+            "idle_other": 1152
+          },
+          "ticks_by_active_mxm": [
+            8905,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 8905,
+          "simultaneous": 0,
+          "net_idle": 3079,
+          "vxm_active": 5826,
+          "transfer": 959,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "990dfc6050638ae8e9c808a0670c259b6904f4f6ab814c5dfcd97ca473dfeefb",
+          "frames": 24,
+          "aliases": 17,
+          "native": "b7fb6bc6b32c7ecf2dcbed987928f36e88f0968f4a7915adba0248d7d4e9376e",
+          "task": "9a6e1e28ce77459a0f06c4b0f676b129cda9914fc1d2594e0ded225036c72fb4"
+        },
+        "ffn": {
+          "mxm_lanes": {
+            "mxm_busy": 734400,
+            "mxm_1_to_3_unused": 5440,
+            "vxm_alone": 1832,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 592,
+            "idle_other": 7060
+          },
+          "ticks_by_active_mxm": [
+            2371,
+            960,
+            1280,
+            0,
+            182720
+          ],
+          "net": 187331,
+          "simultaneous": 17864,
+          "net_idle": 1913,
+          "vxm_active": 18322,
+          "transfer": 7396,
+          "pure_wait": 62602,
+          "store": 0,
+          "trace": "8c2fedc9c28ea925d5897cf40dff6a30ba251aa311745575409b21ba8e2f5409",
+          "frames": 71,
+          "aliases": 3,
+          "native": "420a8fada2aba51e560cdf363071f6b31603417259d10d524a1bb9a962f5da98",
+          "task": "a76898d1b1bd83c2890d0f7c7e621614b074d5b256265b6f4e9e7f5293930eb5"
+        },
+        "res2": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 6304,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 2680,
+            "idle_other": 1176
+          },
+          "ticks_by_active_mxm": [
+            2540,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 2540,
+          "simultaneous": 0,
+          "net_idle": 964,
+          "vxm_active": 1576,
+          "transfer": 1108,
+          "pure_wait": 0,
+          "store": 35094,
+          "trace": "c76f7d50579f337ab5e04b56ce829ddfb227bdb10316b18d25aa4382d3b6526d",
+          "frames": 18,
+          "aliases": 136,
+          "native": "eb2e58f43793459611858a21d0855b96bb108271faf618c86e03547de8953747",
+          "task": "18c9769fc1d4275b5f3363fb25def954c91fd81c71dee8ebece5815a7121fae4"
+        }
+      },
+      "net_mxm_lanes": {
+        "mxm_busy": 1259968,
+        "mxm_1_to_3_unused": 64156,
+        "vxm_alone": 76892,
+        "idle_sxm_and_command": 6832,
+        "idle_sxm_alone": 24824,
+        "idle_command_alone": 11152,
+        "idle_other": 34192
+      },
+      "external": {
+        "attention": {
+          "pages": 64,
+          "pages_with_wait": 63,
+          "physical_bytes": 167731200,
+          "pure_wait": 88852,
+          "elapsed": 243759,
+          "overlap": 145023
+        },
+        "ffn": {
+          "pages": 105,
+          "pages_with_wait": 102,
+          "physical_bytes": 235315200,
+          "pure_wait": 62602,
+          "elapsed": 246439,
+          "overlap": 182144
+        }
+      },
+      "physical_projection_segments": {
+        "net": 347542,
+        "weighted_mxm": 0.9063422550368013,
+        "other_net": 21962
+      }
+    },
+    "timed": {
+      "total": {
+        "cycles": 536520,
+        "mxm": 0.587102065160665,
+        "vxm": 0.058896453067919186,
+        "mac": 0.5678073510773131
+      },
+      "net": {
+        "cycles": 369504,
+        "mxm": 0.8524725036806097,
+        "vxm": 0.08551768045812765,
+        "mac": 0.8244565688057504
+      },
+      "mxm_slots": 1259968,
+      "vxm_slots": 505586,
+      "frames": 676,
+      "logical_mac": 124780544000,
+      "first_input": 10303,
+      "all_host_input": 36359,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": 130657,
+      "diagnostic_readback": 35197,
+      "net_idle": 19250,
+      "simultaneous": 75546,
+      "execution": {
+        "runner": "34da36ec409fcef4a2517a1fde2d2a2230b7b645144823942c755100ab74dc98",
+        "exporter": "93bf138dfee8ba8b643f01ed253eaf1053dab3fe652c0453a27d12054d795dce",
+        "manifest": "79324a42bfb26e6ba977ac9169bd83daf159edf9f8438da595e64c093eab7351",
+        "launch": "/home/hjhuang/timesintelli/h3-block-1229-leases/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
+      },
+      "pipeline_sha256": "4e7f8d8908d3ebe7a759b3d088912601f3e066a9d72902bb078f1e7c479feafb",
+      "icu_index_sha256": "7e321f8ab7d5ecf36fc60db58c664e982202d8f329923daf4f1747208c889365",
+      "summary_sha256": "d4368197255e14ee4cf2d133ba18abc955d43d6d39e4ac090e4f566be6e978d3",
+      "wall": {
+        "start": "2026-12-29T15:43:52Z",
+        "finish": "2026-12-29T17:55:02Z",
+        "seconds": 7870
+      },
+      "intermediate": "sram",
+      "diagnostic_wall": {
+        "start": "2026-12-29T15:43:52Z",
+        "finish": "2026-12-29T18:04:11Z",
+        "seconds": 8419
+      },
+      "net_breakdown": {
+        "msa": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 23296,
+            "idle_sxm_and_command": 1732,
+            "idle_sxm_alone": 5856,
+            "idle_command_alone": 2280,
+            "idle_other": 1104
+          },
+          "ticks_by_active_mxm": [
+            8567,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 8567,
+          "simultaneous": 0,
+          "net_idle": 2743,
+          "vxm_active": 5824,
+          "transfer": 10303,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "a8e106114ebfece112825c35eec0935c902260c0b793d73cb80bf872dd8742e6",
+          "frames": 24,
+          "aliases": 0,
+          "native": "45847a38ae3d5de8bd982bead33ab5ed7bac4e5fb944551c0b0c86b2e3d2bd87",
+          "task": "5ef4c2a86006b8933bb76fab55c9d57a7b330290d7df14e5080ca9f252b07680"
+        },
+        "attention": {
+          "mxm_lanes": {
+            "mxm_busy": 525568,
+            "mxm_1_to_3_unused": 58716,
+            "vxm_alone": 15652,
+            "idle_sxm_and_command": 3520,
+            "idle_sxm_alone": 11832,
+            "idle_command_alone": 2352,
+            "idle_other": 23204
+          },
+          "ticks_by_active_mxm": [
+            14140,
+            11697,
+            6079,
+            11467,
+            116828
+          ],
+          "net": 160211,
+          "simultaneous": 57682,
+          "net_idle": 10227,
+          "vxm_active": 61595,
+          "transfer": 6191,
+          "pure_wait": 67965,
+          "store": 0,
+          "trace": "465346e2d4e8c16e32dddd8b96f6bf4158b4efa4eb6a8adea83d6830e990938f",
+          "frames": 534,
+          "aliases": 3,
+          "native": "4ebf3347643428a8e8443b920c7da64fde00071e76f51a04c4c10c690edd29e1",
+          "task": "840787ae357537fab13123d3e86fdd1630d26a052fc252a1e5b9aea583802722"
+        },
+        "res1": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 6504,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 800,
+            "idle_other": 496
+          },
+          "ticks_by_active_mxm": [
+            1950,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 1950,
+          "simultaneous": 0,
+          "net_idle": 324,
+          "vxm_active": 1626,
+          "transfer": 10759,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "d008bc537ae00e79aab6a192b95867b026162e4443da1f0935d38382bf6ebc85",
+          "frames": 5,
+          "aliases": 17,
+          "native": "ab5a99a1c5d956daf5d74dc1184a913ec76d0ab87cd825d101e15de9b10e97af",
+          "task": "0a21bc80854e070f432b45b5fdb331ede70573887d885861cd002d63ea88066b"
+        },
+        "mlp": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 23304,
+            "idle_sxm_and_command": 1580,
+            "idle_sxm_alone": 7136,
+            "idle_command_alone": 2448,
+            "idle_other": 1152
+          },
+          "ticks_by_active_mxm": [
+            8905,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 8905,
+          "simultaneous": 0,
+          "net_idle": 3079,
+          "vxm_active": 5826,
+          "transfer": 772,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "89cba35c12da7d82d57c05b189345ed76a6f1aa0b55cd01f2b665733cd0eb712",
+          "frames": 24,
+          "aliases": 17,
+          "native": "b7fb6bc6b32c7ecf2dcbed987928f36e88f0968f4a7915adba0248d7d4e9376e",
+          "task": "9a6e1e28ce77459a0f06c4b0f676b129cda9914fc1d2594e0ded225036c72fb4"
+        },
+        "ffn": {
+          "mxm_lanes": {
+            "mxm_busy": 734400,
+            "mxm_1_to_3_unused": 5440,
+            "vxm_alone": 1832,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 592,
+            "idle_other": 7060
+          },
+          "ticks_by_active_mxm": [
+            2371,
+            960,
+            1280,
+            0,
+            182720
+          ],
+          "net": 187331,
+          "simultaneous": 17864,
+          "net_idle": 1913,
+          "vxm_active": 18322,
+          "transfer": 7375,
+          "pure_wait": 62692,
+          "store": 0,
+          "trace": "ecbce38f69f8581e792990bccc443bc326467aceb4929d1a45ca4c711ae1f889",
+          "frames": 71,
+          "aliases": 3,
+          "native": "420a8fada2aba51e560cdf363071f6b31603417259d10d524a1bb9a962f5da98",
+          "task": "a76898d1b1bd83c2890d0f7c7e621614b074d5b256265b6f4e9e7f5293930eb5"
+        },
+        "res2": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 6304,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 2680,
+            "idle_other": 1176
+          },
+          "ticks_by_active_mxm": [
+            2540,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 2540,
+          "simultaneous": 0,
+          "net_idle": 964,
+          "vxm_active": 1576,
+          "transfer": 959,
+          "pure_wait": 0,
+          "store": 35197,
+          "trace": "63d710d9cbbfbd0cb610c76fe786fd5a9b255154fa689c5984eab03afbf81727",
+          "frames": 18,
+          "aliases": 136,
+          "native": "eb2e58f43793459611858a21d0855b96bb108271faf618c86e03547de8953747",
+          "task": "18c9769fc1d4275b5f3363fb25def954c91fd81c71dee8ebece5815a7121fae4"
+        }
+      },
+      "net_mxm_lanes": {
+        "mxm_busy": 1259968,
+        "mxm_1_to_3_unused": 64156,
+        "vxm_alone": 76892,
+        "idle_sxm_and_command": 6832,
+        "idle_sxm_alone": 24824,
+        "idle_command_alone": 11152,
+        "idle_other": 34192
+      },
+      "external": {
+        "attention": {
+          "pages": 64,
+          "pages_with_wait": 63,
+          "physical_bytes": 167731200,
+          "pure_wait": 67965,
+          "elapsed": 222764,
+          "overlap": 144915
+        },
+        "ffn": {
+          "pages": 105,
+          "pages_with_wait": 101,
+          "physical_bytes": 235315200,
+          "pure_wait": 62692,
+          "elapsed": 246032,
+          "overlap": 181649
+        }
+      },
+      "physical_projection_segments": {
+        "net": 347542,
+        "weighted_mxm": 0.9063422550368013,
+        "other_net": 21962
+      }
+    },
+    "original": {
+      "total": {
+        "cycles": 557374,
+        "mxm": 0.5651357975075981,
+        "vxm": 0.0566928579373993,
+        "mac": 0.546562990021063
+      },
+      "net": {
+        "cycles": 369504,
+        "mxm": 0.8524725036806097,
+        "vxm": 0.08551768045812765,
+        "mac": 0.8244565688057504
+      },
+      "mxm_slots": 1259968,
+      "vxm_slots": 505586,
+      "frames": 676,
+      "logical_mac": 124780544000,
+      "first_input": 10303,
+      "all_host_input": 36416,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": 151454,
+      "diagnostic_readback": 35094,
+      "net_idle": 19250,
+      "simultaneous": 75546,
+      "execution": {
+        "runner": "db8007e414ebb318a95a5aaa4efdaf3e20ef2f7336e56f1157de287bc3bca297",
+        "exporter": "b7c4d9d657bda9b488ab6879cdd412ecbe4c87007d14dc225f457a47bec26c56",
+        "manifest": "79324a42bfb26e6ba977ac9169bd83daf159edf9f8438da595e64c093eab7351",
+        "launch": "/home/hjhuang/timesintelli/h3-block-1229/b3/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
+      },
+      "pipeline_sha256": "15bafcb229a384fa11b7d1f4f67a1977a1102deef16f88bf8f3f16e358a13644",
+      "icu_index_sha256": "d3137a641dc670c976797fbfe48ace6d0c0957f0d4ebcd18e14e201d6d3c708e",
+      "summary_sha256": "63fea9040879bea8eee79957deb53f2a4053390f0a8a1308145838b4c79a74e2",
+      "wall": {
+        "start": "2026-12-29T12:52:06Z",
+        "finish": "2026-12-29T17:52:42Z",
+        "seconds": 18036
+      },
+      "intermediate": "sram",
+      "diagnostic_wall": {
+        "start": "2026-12-29T12:52:06Z",
+        "finish": "2026-12-29T17:51:05Z",
+        "seconds": 17939
+      },
+      "net_breakdown": {
+        "msa": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 23296,
+            "idle_sxm_and_command": 1732,
+            "idle_sxm_alone": 5856,
+            "idle_command_alone": 2280,
+            "idle_other": 1104
+          },
+          "ticks_by_active_mxm": [
+            8567,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 8567,
+          "simultaneous": 0,
+          "net_idle": 2743,
+          "vxm_active": 5824,
+          "transfer": 10303,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "a8e106114ebfece112825c35eec0935c902260c0b793d73cb80bf872dd8742e6",
+          "frames": 24,
+          "aliases": 0,
+          "native": "45847a38ae3d5de8bd982bead33ab5ed7bac4e5fb944551c0b0c86b2e3d2bd87",
+          "task": "5ef4c2a86006b8933bb76fab55c9d57a7b330290d7df14e5080ca9f252b07680"
+        },
+        "attention": {
+          "mxm_lanes": {
+            "mxm_busy": 525568,
+            "mxm_1_to_3_unused": 58716,
+            "vxm_alone": 15652,
+            "idle_sxm_and_command": 3520,
+            "idle_sxm_alone": 11832,
+            "idle_command_alone": 2352,
+            "idle_other": 23204
+          },
+          "ticks_by_active_mxm": [
+            14140,
+            11697,
+            6079,
+            11467,
+            116828
+          ],
+          "net": 160211,
+          "simultaneous": 57682,
+          "net_idle": 10227,
+          "vxm_active": 61595,
+          "transfer": 6191,
+          "pure_wait": 88852,
+          "store": 0,
+          "trace": "7214adb31685efbf123c5b3ebcba4ec21986b93c25c68bd917059cfbf2d77998",
+          "frames": 534,
+          "aliases": 3,
+          "native": "4ebf3347643428a8e8443b920c7da64fde00071e76f51a04c4c10c690edd29e1",
+          "task": "840787ae357537fab13123d3e86fdd1630d26a052fc252a1e5b9aea583802722"
+        },
+        "res1": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 6504,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 800,
+            "idle_other": 496
+          },
+          "ticks_by_active_mxm": [
+            1950,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 1950,
+          "simultaneous": 0,
+          "net_idle": 324,
+          "vxm_active": 1626,
+          "transfer": 10459,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "5c0b8cb36818338ccedf0ed4e0437bf73d8f7b2f68532ec1c265990862def354",
+          "frames": 5,
+          "aliases": 17,
+          "native": "ab5a99a1c5d956daf5d74dc1184a913ec76d0ab87cd825d101e15de9b10e97af",
+          "task": "0a21bc80854e070f432b45b5fdb331ede70573887d885861cd002d63ea88066b"
+        },
+        "mlp": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 23304,
+            "idle_sxm_and_command": 1580,
+            "idle_sxm_alone": 7136,
+            "idle_command_alone": 2448,
+            "idle_other": 1152
+          },
+          "ticks_by_active_mxm": [
+            8905,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 8905,
+          "simultaneous": 0,
+          "net_idle": 3079,
+          "vxm_active": 5826,
+          "transfer": 959,
+          "pure_wait": 0,
+          "store": 0,
+          "trace": "990dfc6050638ae8e9c808a0670c259b6904f4f6ab814c5dfcd97ca473dfeefb",
+          "frames": 24,
+          "aliases": 17,
+          "native": "b7fb6bc6b32c7ecf2dcbed987928f36e88f0968f4a7915adba0248d7d4e9376e",
+          "task": "9a6e1e28ce77459a0f06c4b0f676b129cda9914fc1d2594e0ded225036c72fb4"
+        },
+        "ffn": {
+          "mxm_lanes": {
+            "mxm_busy": 734400,
+            "mxm_1_to_3_unused": 5440,
+            "vxm_alone": 1832,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 592,
+            "idle_other": 7060
+          },
+          "ticks_by_active_mxm": [
+            2371,
+            960,
+            1280,
+            0,
+            182720
+          ],
+          "net": 187331,
+          "simultaneous": 17864,
+          "net_idle": 1913,
+          "vxm_active": 18322,
+          "transfer": 7396,
+          "pure_wait": 62602,
+          "store": 0,
+          "trace": "8c2fedc9c28ea925d5897cf40dff6a30ba251aa311745575409b21ba8e2f5409",
+          "frames": 71,
+          "aliases": 3,
+          "native": "420a8fada2aba51e560cdf363071f6b31603417259d10d524a1bb9a962f5da98",
+          "task": "a76898d1b1bd83c2890d0f7c7e621614b074d5b256265b6f4e9e7f5293930eb5"
+        },
+        "res2": {
+          "mxm_lanes": {
+            "mxm_busy": 0,
+            "mxm_1_to_3_unused": 0,
+            "vxm_alone": 6304,
+            "idle_sxm_and_command": 0,
+            "idle_sxm_alone": 0,
+            "idle_command_alone": 2680,
+            "idle_other": 1176
+          },
+          "ticks_by_active_mxm": [
+            2540,
+            0,
+            0,
+            0,
+            0
+          ],
+          "net": 2540,
+          "simultaneous": 0,
+          "net_idle": 964,
+          "vxm_active": 1576,
+          "transfer": 1108,
+          "pure_wait": 0,
+          "store": 35094,
+          "trace": "c76f7d50579f337ab5e04b56ce829ddfb227bdb10316b18d25aa4382d3b6526d",
+          "frames": 18,
+          "aliases": 136,
+          "native": "eb2e58f43793459611858a21d0855b96bb108271faf618c86e03547de8953747",
+          "task": "18c9769fc1d4275b5f3363fb25def954c91fd81c71dee8ebece5815a7121fae4"
+        }
+      },
+      "net_mxm_lanes": {
+        "mxm_busy": 1259968,
+        "mxm_1_to_3_unused": 64156,
+        "vxm_alone": 76892,
+        "idle_sxm_and_command": 6832,
+        "idle_sxm_alone": 24824,
+        "idle_command_alone": 11152,
+        "idle_other": 34192
+      },
+      "external": {
+        "attention": {
+          "pages": 64,
+          "pages_with_wait": 63,
+          "physical_bytes": 167731200,
+          "pure_wait": 88852,
+          "elapsed": 243759,
+          "overlap": 145023
+        },
+        "ffn": {
+          "pages": 105,
+          "pages_with_wait": 102,
+          "physical_bytes": 235315200,
+          "pure_wait": 62602,
+          "elapsed": 246439,
+          "overlap": 182144
+        }
+      },
+      "physical_projection_segments": {
+        "net": 347542,
+        "weighted_mxm": 0.9063422550368013,
+        "other_net": 21962
+      }
+    }
+  },
+  "savings": {
+    "all_host_input": 57,
+    "all_ddr_load": 0,
+    "handoff_store": 0,
+    "pure_wait": 20797,
+    "net": 0,
+    "total": 20854,
+    "readback": -103,
+    "net_by_stage": {
+      "msa": 0,
+      "attention": 0,
+      "res1": 0,
+      "mlp": 0,
+      "ffn": 0,
+      "res2": 0
+    },
+    "upload_by_stage": {
+      "msa": 0,
+      "attention": 0,
+      "res1": -300,
+      "mlp": 187,
+      "ffn": 21,
+      "res2": 149
+    }
+  },
+  "by_projection": {
+    "attention": {
+      "pages": 64,
+      "earlier": 33,
+      "changed_streams": 33,
+      "lease_advance_sum": 24507,
+      "pinned_dma_to_rx": 80170,
+      "timed_dma_to_rx": 55663,
+      "actual_saved": 20887
+    },
+    "ffn": {
+      "pages": 105,
+      "earlier": 0,
+      "changed_streams": 0,
+      "lease_advance_sum": 0,
+      "pinned_dma_to_rx": 10669,
+      "timed_dma_to_rx": 10669,
+      "actual_saved": -90
+    }
+  }
+}

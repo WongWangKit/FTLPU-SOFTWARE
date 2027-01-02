@@ -1,0 +1,43 @@
+{
+  "width": 5376,
+  "frames": 21,
+  "linked": "321d2037afd2aa982c4770ba0797d3ecf7f3e4f6128c2d72c2859001b76b8520",
+  "pipeline": "d38d1fc371e063eb4a4d647779b5992f6266cd28cf58e4035e13db9d0b91b311",
+  "columns": "5d5099be7654b1636065b9bdcf9635a1bcd70e2efeac10736b8453fc5fa16ad4",
+  "verified": {
+    "fifo_commands": 19,
+    "reduction_words": 17,
+    "paired_reductions": 8,
+    "ordered_adds": 16,
+    "forwarded_words": 17,
+    "last_word": 256,
+    "inverse_columns": 14
+  },
+  "rejected": {
+    "port": "unmatched FIFO-to-square route at 0/0",
+    "missing_plane": "missing or repeated RMS byte plane",
+    "wrong_row": "mismatched RMS planar source",
+    "early_plane": "missing or repeated RMS byte plane"
+  },
+  "timing": {
+    "input": 823,
+    "host_input": 823,
+    "ddr_load": 0,
+    "invocation": 6877,
+    "ready": 7700,
+    "store": 0,
+    "end": 7700,
+    "pure_wait": 0,
+    "page_wait_with_arithmetic": 0,
+    "holds": 0,
+    "net": 6877,
+    "mxm_slots": 0,
+    "vxm_slots": 43293,
+    "mxm_ticks": 0,
+    "vxm_ticks": 4852,
+    "vxm_busy": 5506,
+    "simultaneous": 0,
+    "net_idle": 2025,
+    "sxm_ticks": 4444
+  }
+}

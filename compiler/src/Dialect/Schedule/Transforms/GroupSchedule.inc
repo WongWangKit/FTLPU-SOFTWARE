@@ -41,6 +41,25 @@ void placeIndependentGroups() {
             unsigned(m.getSlice()),unsigned(m.getBank().value_or(0)),unsigned(m.getPackedStream()),read,
             I(*hop),m.getDelay3().value_or(false)});
     }
+    // A forwarded transpose has no MEM output and no reload. Bind its
+    // two inward bytes at the actual SXM return edge, including the tail
+    // of a partial word. Ordinary FIFO captures remain MEM domains.
+    if (!reductionFifoRows.empty()) {
+        const auto word=s.target.memory().bytes_per_word;
+        const auto latency=ftlpu::sxm_fifo::first_output_cycle(word,s.target.throughput().tile_rows);
+        const auto hop=s.target.transport_latency(fc::target::StreamEndpoint::SxmResult,
+            fc::target::StreamEndpoint::VxmInput,fc::target::StreamDirection::West,0);
+        if (!hop) throw std::invalid_argument("NVX3 missing FIFO return route");
+        for (auto [op,rows]:reductionFifoRows) {
+            auto fifo=llvm::cast<SxmOp>(op);
+            const auto dst=fifo.getDestinationStreams();
+            if (fifo.getOpcode()!="transpose" || dst.size()!=2)
+                throw std::invalid_argument("NVX3 malformed FIFO return");
+            for (auto stream:dst)
+                calendar.fifoInput(fifo.getHemisphere(),llvm::cast<mlir::IntegerAttr>(stream).getInt(),
+                                   integer(op,"cycle")+latency+*hop,rows,word);
+        }
+    }
     calendar.schedule();
     ftlpu::VxmProgram program;
     unsigned j=0;

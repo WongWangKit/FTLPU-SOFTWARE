@@ -722,6 +722,64 @@
     s.pack(src, dst, {I(rr.size()), I(cc.size())}, sorted,
            packedWords(destShape, first));
   }
+  // Merge consecutive rows of an explicitly selected FP32 gather. The
+  // binding phase still owns every range. Require a complete physical and
+  // SSA certificate for every row, then run the ordinary transfer emitter
+  // on each maximal subrange. Never extend a single-row broadcast.
+  bool movePlanarRows(const Tensor &value,mlir::DictionaryAttr dest) {
+    const I word=s.target.memory().bytes_per_word;
+    if(!planner.panelQueryPipeline || weightPingPong || s.deferTransportDrains ||
+       s.pendingTransportDrain || !s.concurrentTransportStreams.empty() ||
+       value.dtype!="f32" || value.shape.size()!=2 || value.shape[1]!=word ||
+       value.shape[0]<2 || value.shape[0]>word || I(value.refs.size())!=value.size())return false;
+    auto plain=[&](mlir::DictionaryAttr home,I n) {
+      return home && text(home,"kind")=="fp32_quad_planar" &&
+             text(home,"hemisphere")=="both" && field(home,"instruction_count")==n &&
+             field(home,"address_stride",1)==1 && !field(home,"bank_tile_rows") &&
+             !home.get("storage_shape") && !home.get("storage_offset") &&
+             !home.get("native_read_home") && !home.get("planar_read") &&
+             !home.get("broadcast_row_repeat") && slices(home).size()==4;
+    };
+    if(!plain(dest,value.shape[0]))return false;
+    struct Run { I row,count,node; mlir::DictionaryAttr source; };
+    std::vector<Run> runs;
+    I last=-1;
+    for(I i=0;i<value.shape[0];++i) {
+      auto ref=value.refs[i*word];
+      if(ref.node<=last || ref.output || ref.index)return false;
+      last=ref.node;
+      const auto &p=planner.nodes.at(last);
+      if(!p.function || !p.function->hasAttr("ftlpu.column_rows") ||
+         p.outputs.size()!=1 || p.outputs[0].shape!=V{1,word} ||
+         p.outputs[0].dtype!="f32" || p.deviceTaskDrain)return false;
+      for(I j=0;j<word;++j) {
+        auto r=value.refs[i*word+j];
+        if(r.node!=ref.node || r.output || r.index!=j)return false;
+      }
+      auto h=cache.at({ref.node,0});
+      if(!plain(h,1) || overlap(h,dest))return false;
+      if(!runs.empty()) {
+        auto &run=runs.back();
+        auto row=field(run.source,"base_row")+run.count;
+        if(row<s.target.memory().sram_depth_rows &&
+           s.change(run.source,J{{"base_row",row}})==h) {
+          ++run.count;
+          continue;
+        }
+      }
+      runs.push_back({i,1,ref.node,h});
+    }
+    if(I(runs.size())>=value.shape[0])return false;
+    for(auto &run:runs) {
+      auto src=s.change(run.source,J{{"instruction_count",run.count}});
+      I begin=s.cursor;
+      move(src,dest,{run.count,word},value.shape,range(run.count*word),
+           range(run.count*word,run.row*word));
+      if(s.cursor>begin)s.emit("timeline",J{{"name","mem_materialize."+planner.nodes[run.node].name},
+          {"start",begin},{"end",s.cursor}});
+    }
+    return true;
+  }
   void materialize(const Tensor &value, mlir::DictionaryAttr dest,
                    bool allowSerialDrains = false, Key port={-1,-1}) {
     if (auto owner=dest.getAs<mlir::DictionaryAttr>("native_read_home")) {
@@ -733,6 +791,7 @@
       materialize(value,peer.getDictionary(&s.context),allowSerialDrains,port);
       return;
     }
+    if(!allowSerialDrains && movePlanarRows(value,dest))return;
     if(s.consumerMulticast) if(auto home=contiguousPairView(value)) {
       const I begin=s.cursor;
       move(home,dest,value.shape,value.shape,range(value.size()),range(value.size()));

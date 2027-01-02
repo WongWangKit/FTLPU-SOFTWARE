@@ -328,7 +328,13 @@ function csvWorkerMain() {
 
   self.onmessage = async ({data}) => {
     try {
-      const reader = data.file.stream().getReader();
+      // The offline viewer sends the compressed bytes directly. Decoding here
+      // keeps large traces off the main thread and avoids a second, decoded
+      // browser file (which can fail when temporary storage is limited).
+      const stream = data.gzip
+        ? new Response(data.gzip).body.pipeThrough(new DecompressionStream("gzip"))
+        : data.file.stream();
+      const reader = stream.getReader();
       const decoder = new TextDecoder();
       let loaded = 0;
       let reported = 0;
@@ -1719,7 +1725,7 @@ function setActiveCursor(name) {
   dom.waveCanvas.classList.toggle("cursor-locked", name === "locked");
 }
 
-async function loadFile(file) {
+async function loadFile(file, gzip = null) {
   if (!file) return;
   disposeCsvWorker(state.loadWorker);
   state.loadWorker = null;
@@ -1744,7 +1750,7 @@ async function loadFile(file) {
       };
       worker.onerror = (event) => reject(
         new Error(event.message || "CSV worker failed"));
-      worker.postMessage({file});
+      worker.postMessage({file, gzip});
     });
     disposeCsvWorker(worker);
     state.loadWorker = null;

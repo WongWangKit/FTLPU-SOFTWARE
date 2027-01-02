@@ -528,7 +528,16 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
     auto paired=mm::plan(weights,resources,candidate);
     if(paired.paired && paired.keep_acc && paired.split_k && n>2*tile) physical=paired;
   }
-  const I columnsPerItem=physical.columns_per_item, columnsPerPage=physical.columns_per_page;
+  const I columnsPerItem=physical.columns_per_item;
+  // A weight slot can hold many more panels than their live outputs
+  // when K is short. Restrict only the N pages of a full-K planar W8
+  // result. Split reductions and explicitly planned FP8 pages keep
+  // their own proven tile and accumulation order.
+  const bool planarDrain = !physical.split_k && !fp8 && !quantizeActivation &&
+      input.dtype=="bf16" && weight.dtype=="i8" && output.dtype=="f32" &&
+      !attributes.get("acc_reduction") && !attributes.get("planned_page_widths");
+  const I columnsPerPage=planarDrain ? physical.planar_page_columns(resources.bank_rows)
+                                     : physical.columns_per_page;
   const I groupKTiles=physical.k_tiles_per_page, groupK=groupKTiles*tile;
   const auto localUnits=physical.local_units;
   const bool pairColumns=physical.paired;

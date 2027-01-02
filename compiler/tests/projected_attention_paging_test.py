@@ -12,7 +12,13 @@ def check(opts, root):
     current = opts.plan.read_text(encoding="utf-8")
     if key in older or current.count(value) != 1:
         raise AssertionError("expected the original Plan and a bandwidth Plan")
-    if current.replace(value + ", ", "") != older:
+    stagger = "ftlpu.plan.stagger_page_receivers"
+    if current.count(stagger) > 1:
+        raise AssertionError("repeated independent weight receiver policy")
+    slots = "ftlpu.plan.head_slot_priority"
+    if current.count(slots) > 1 or (slots in current and stagger not in current):
+        raise AssertionError("head priority needs independent receivers")
+    if current.replace(value + ", ", "").replace(stagger + ", ", "").replace(slots + ", ", "") != older:
         raise AssertionError("paging scope unexpectedly changed the symbolic bindings")
 
     def reject(case, source, expected, override=None):
@@ -41,6 +47,14 @@ def check(opts, root):
     reject("new-request-local", current, mismatch, "bandwidth-local")
     reject("bad-type", current.replace(value, f"{key} = true"), invalid)
     reject("bad-policy", current.replace(value, f'{key} = "unknown"'), invalid)
+    if stagger in current:
+        diagnostic = "invalid independent weight receiver policy"
+        reject("non-unit-receivers", current.replace(stagger, stagger + " = true"), diagnostic)
+        reject("ineligible-receivers", current.replace(value, f'{key} = "bandwidth-local"'), diagnostic)
+    if slots in current:
+        diagnostic = "invalid projection head slot priority"
+        reject("non-unit-slots", current.replace(slots, slots + " = true"), diagnostic)
+        reject("slots-without-receivers", current.replace(stagger + ", ", ""), diagnostic)
 
 
 if __name__ == "__main__":

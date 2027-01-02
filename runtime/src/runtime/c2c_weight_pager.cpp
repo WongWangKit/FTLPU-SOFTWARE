@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <string_view>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -820,8 +822,14 @@ C2cWeightPageFence C2cWeightPager::schedule_common(
         for (const auto& segment : page.segments)
             queues.push_back(InstructionControlUnit::mem_queue(
                 segment.hemisphere, segment.slice, segment.bank));
+        // Reproduce a whole-program reservation for controlled comparisons.
+        // This selects a stricter schedule only. The loader always performs
+        // the independent proof from the actual instruction images.
+        using Ports = CommonOverlapCalendar::ResultPorts;
+        const auto* pin = std::getenv("FTLPU_PIN_MXM_RESULT_STREAMS");
+        const auto policy = pin && std::string_view(pin) == "1" ? Ports::Pinned : Ports::Timed;
         const auto lease = overlap_calendar_->select(static_cast<std::uint32_t>(stop),
-            earliestMemCycle, queues);
+            earliestMemCycle, queues, policy);
         producerStart = lease.launch;
         if (producerStart == stop)
             binary.timelines.push_back({"c2c.serial_fallback."

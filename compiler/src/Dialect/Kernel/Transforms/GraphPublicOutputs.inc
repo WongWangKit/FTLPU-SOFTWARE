@@ -309,7 +309,8 @@
           if(!direct)break;
           p=s.change(p,J{{"base_row",base},{"instruction_count",wordsInRun},
               {"address_stride",useOwners?I(1):rows},{"storage_shape",s.array({1,count})}});
-          if(!paired && text(p,"hemisphere")=="both")p=s.change(p,J{{"hemisphere","west"}});
+          if(!paired && text(p,"hemisphere")=="both" && !columnHome({ref.node,ref.output}))
+            p=s.change(p,J{{"hemisphere","west"}});
           if(!firstPlacement)firstPlacement=p;
           // Adjacent logical words from one producer form one strided C2C
           // piece. Do not emit a separate diagnostic binding for every row.

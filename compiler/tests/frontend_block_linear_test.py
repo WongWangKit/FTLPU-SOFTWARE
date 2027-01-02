@@ -24,6 +24,10 @@ def test_only_explicit_backend_settings(tmp_path):
                                                icu_compression="raw-macro", mxm_execution="ws"))
     assert args == ["--target-config", path.resolve().as_posix(), "--sxm-architecture", "fifo",
                     "--icu-compression", "raw-macro", "--mxm-execution", "ws"]
+    assert backend_arguments("ftlpu_opt", {"projection_paging": "bandwidth"}) == [
+        "--projection-paging", "bandwidth"]
+    with pytest.raises(ValueError, match="invalid backend option"):
+        backend_arguments("ftlpu_opt", {"projection_paging": "--output"})
     with pytest.raises(ValueError, match="unsupported backend option"):
         backend_arguments("ftlpu_opt", {"output": "reserved.mlir"})
     with pytest.raises(ValueError, match="invalid backend option"):

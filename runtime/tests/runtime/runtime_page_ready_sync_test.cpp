@@ -175,12 +175,17 @@ BinaryBinding make_weight_binding()
     binding.index = 0;
     binding.access = BindingAccess::Input;
     binding.element_type = BindingElementType::I8;
-    binding.layout = BindingLayout::W8A16AttentionWeightStriped;
-    binding.byte_size = 32 * 128;
+    // Keep the original attention page on narrow arrays. Wide MXMs use
+    // one dense page with two output pairs and the same ready/release edges.
+    constexpr auto width = hw::kPhysicalVectorBytes;
+    constexpr bool dense = width > 64;
+    binding.layout = dense ? BindingLayout::W8A16MxmWeightStriped
+                           : BindingLayout::W8A16AttentionWeightStriped;
+    binding.byte_size = width * 4 * width;
     binding.base_row = 0;
-    binding.instruction_count = 8;
+    binding.instruction_count = width / 4;
     binding.address_stride = 1;
-    binding.shape = {32, 128};
+    binding.shape = {width, 4 * width};
     binding.slices = {20, 21, 22, 23, 24, 25, 26, 27};
     binding.role = "weight";
     binding.name = "q_proj.weight";
@@ -188,10 +193,10 @@ BinaryBinding make_weight_binding()
     binding.bank = 0;
     binding.paged_weight = true;
     binding.page_count = 1;
-    binding.page_rows = 8;
-    binding.page_granularity = 1;
+    binding.page_rows = binding.instruction_count;
+    binding.page_granularity = dense ? 2 : 1;
     binding.page_role_group_count = 1;
-    binding.page_items_per_slice_group = 1;
+    binding.page_items_per_slice_group = binding.page_granularity;
     binding.page_bank_count = 2;
     binding.page_storage_slices = binding.slices;
     return binding;

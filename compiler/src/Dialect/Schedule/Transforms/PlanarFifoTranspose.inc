@@ -229,8 +229,62 @@ void emitGatheredFifo(I ni, mlir::Operation *conversionBegin=nullptr,
     if(free>=s.target.streams().c2c_streams_per_direction)
       rotaryPort=other;
   }
-  const I port=rotary?rotaryPort:longFrame?22:activation?(duringGate?20:6):node.activationWindow>=0?2:4;
-  const I inputPort=rotary?rotaryPort:activation?22:concurrentInput?capturePort:16;
+  // In a page-free normalization region the two FIFOs may run side by
+  // side. Use distinct forward, return and bridged streams. The physical
+  // calendar still accounts for both ends, including the bridged write.
+  const bool normPair=streams==32 && !weightPingPong && !activation && !longFrame &&
+     !concurrentInput && node.mirroredJoin && node.inputs.size()==1 && node.in.empty() &&
+     node.outputs.size()==1 && !node.fifoPanelRows && planner.nodes.back().function &&
+     planner.nodes.back().function->hasAttr("ftlpu.channel_affine");
+  // A full column result feeds this FIFO while the following independent
+  // column reads its FP32 operands. The default return pair 4/5 aliases
+  // the second operand at the VXM bridge. Keep the 16/17 request, tap
+  // and forward on a separate pair. No launch or reservation is removed:
+  // the ordinary physical calendar still owns both SR directions, MEM
+  // ports and row lifetimes, as well as the SXM and VXM issue windows.
+  const bool panelReturn=[&] {
+    if(!planner.panelFifoOverlap || !planner.panelSoftmaxColumns ||
+       planner.columnQK || planner.splitMxmResults || weightPingPong ||
+       !graphScheduleEnabled || !graphScheduleBoundary.empty() ||
+       !graphRegion || graphRegion->node!=ni || !graphRegion->barrier.empty() ||
+       activeActivationPage>=0 || inResidentAttention || ni<1 ||
+       ni+1>=I(planner.nodes.size()) || streams!=32 || sourceSide ||
+       !node.gatheredFifo || !node.mirroredJoin || node.fifoPanelRows ||
+       node.activationWindow>=0 || node.deviceTaskDrain || node.drainedFifoTile ||
+       node.parallel>=0 || !node.in.empty() || node.inputs.size()!=1 ||
+       node.out.size()!=1 || rows!=word || cols!=word || value.dtype!="bf16" ||
+       value.external() || value.refs.empty() || runs.size()!=1 ||
+       runs.front().stride!=1 || runs.front().count!=word)return false;
+    const auto ref=value.refs.front();
+    if(ref.node!=ni-1 || ref.output || ref.index ||
+       !value.refs.isWholeProducer(ref,word*word))return false;
+    for(auto home:{runs.front().home,node.out.front()})
+      if(!home || text(home,"kind")!="fp16_pair_planar" ||
+         text(home,"hemisphere")!="both" || field(home,"bank_tile_rows") ||
+         slices(home).size()!=2 || home.get("planar_read"))return false;
+    for(I id:{ni-1,ni+1}) {
+      auto &v=planner.nodes[id];
+      if(!v.function || !v.function->hasAttr("ftlpu.column_rows") ||
+         v.function->hasAttr("ftlpu.imem_drain_after") || v.deviceTaskDrain ||
+         v.activationWindow>=0 || !independentRegion(v) || v.inputs.size()!=2 ||
+         v.outputs.size()!=1 || v.outputs.front().dtype!="bf16")return false;
+      for(const auto &operand:v.inputs) {
+        if(operand.dtype!="f32")return false;
+        for(auto producer:operand.refs.producers())if(producer.first>=ni-1)return false;
+      }
+    }
+    return true;
+  }();
+  // Opposite raw input words use disjoint forward and return pairs.
+  // Keep the SR at each tap and at the passive bridge on the common
+  // calendar, including the receiving side's write and route flight.
+  const bool otherIngress=planner.panelQueryPipeline && sourceSide &&
+      streams==32 && !activation && !rotary && !panelReturn &&
+      !longFrame && !concurrentInput && !weightPingPong &&
+      node.inputs.size()==1 && node.in.empty() &&
+      node.inputs.front().shape[1]<word && !node.fifoPanelRows && !node.deviceTaskDrain;
+  const I port=normPair?streams-2*(1+sourceSide):otherIngress?12:panelReturn?20:rotary?rotaryPort:longFrame?22:activation?(duringGate?20:6):node.activationWindow>=0?2:4;
+  const I inputPort=normPair?streams/2+sourceSide*2:otherIngress?18:rotary?rotaryPort:activation?22:concurrentInput?capturePort:16;
   s.emit("sxm",J{{"cycle",capture},{"hemisphere",sourceSide},{"opcode","transpose"},
       {"source_streams",s.array({inputPort,inputPort+1})},{"destination_streams",s.array({streams+port,streams+port+1})},
       {"permute_map",s.array(V(word,0))},{"weight_layout","vector_columns"}});
@@ -334,6 +388,15 @@ bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
     const I validCols=std::min(t.cols,fromShape[0]-t.srcRow);
     const I toWord = t.col / word * toShape[0] + t.row;
     const I start = s.cursor;
+    // A mirrored FP32 row consists of two independent byte pairs.
+    // Feed one pair to each FIFO. A local tap and the other hemisphere's
+    // terminating write reconstruct both copies without a second sweep.
+    const bool dualRow=kind=="fp32_quad_planar" && fromH=="both" && toH=="both" &&
+        fromShape==V{1,word} && toShape==V{word,word} && t.rows==word && t.cols==word &&
+        t.srcRow==0 && t.srcCol==0 && !fromWord && !toWord &&
+        streams==32 && !weightPingPong && !planner.nodes.empty() && planner.nodes.back().function &&
+        planner.nodes.back().function->hasAttr("ftlpu.channel_affine") &&
+        slices(src).size()==4 && slices(dst).size()==4;
     for (I side = 0; side < 2; ++side) {
       const std::string h = side ? "west" : "east";
       if ((fromH != "both" && h != fromH) || (fromH == "both" && toH != "both" && h != toH)) continue;
@@ -346,7 +409,9 @@ bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
       const I port = 4+side*2;
       std::map<I,Key> writes;
       I capture=start+lead;
+      const I forward=dualRow ? streams/2+2*side : 16;
       for (I p = 0; p < I(ids.size()); p += 2) {
+        if(dualRow && p!=side*2)continue;
         // FP32 uses two FIFO transactions. A different byte plane can live
         // in the same physical MEM ICU as the preceding transaction's output.
         // Choose the earliest FIFO capture whose two reads fit together.
@@ -365,22 +430,30 @@ bool movePlanarFifoTranspose(mlir::DictionaryAttr src, mlir::DictionaryAttr dst,
           } while (capture!=previous);
         }
         s.emit("sxm",J{{"cycle",capture},{"hemisphere",side},{"opcode","transpose"},
-            {"source_streams",s.array({16,17})},{"destination_streams",s.array({streams+port,streams+port+1})},
+            {"source_streams",s.array({forward,forward+1})},{"destination_streams",s.array({streams+port,streams+port+1})},
             {"permute_map",s.array(V(word,0))},{"weight_layout","vector_columns"}});
         for (I b = 0; b < 2; ++b) {
           const I rd = capture - *s.target.transport_latency(E::Mem,E::SxmInput,D::East,ids[p+b]);
           const I addr = field(from,"base_row")+fromWord;
-          s.mem(rd,from,p+b,"read",addr,16+b,{validCols,1,1},{1,0,0});
-          if (validCols < word)
+          if(validCols==1) s.mem(rd,from,p+b,"read",addr,forward+b,{word,1,1},{0,0,0});
+          else s.mem(rd,from,p+b,"read",addr,16+b,{validCols,1,1},{1,0,0});
+          if (validCols > 1 && validCols < word)
             s.mem(rd+validCols,from,p+b,"read",addr+validCols-1,16+b,{word-validCols,1,1},{0,0,0});
           const I latency = cross ?
               *s.target.transport_latency(E::SxmResult,E::VxmInput,D::West,0)+1+outputs[p+b]/s.group :
               *s.target.transport_latency(E::SxmResult,E::Mem,D::West,outputs[p+b]);
           const I wr = capture + offset + latency;
           writes[outputs[p+b]]={wr,wr+t.rows};
-          s.mem(wr,to,p+b,"write",field(to,"base_row")+toWord,(cross?0:streams)+port+b,
+          s.mem(wr,to,p+b,dualRow?"write_tap":"write",field(to,"base_row")+toWord,(cross?0:streams)+port+b,
                 {t.rows,1,1},{1,0,0});
           s.cursor = std::max(s.cursor,wr+word+sl);
+          if(dualRow) {
+            auto peer=s.change(dst,J{{"hemisphere",side?"east":"west"}});
+            const I distant=capture+offset+
+                 *s.target.transport_latency(E::SxmResult,E::VxmInput,D::West,0)+1+outputs[p+b]/s.group;
+            s.mem(distant,peer,p+b,"write",field(peer,"base_row"),port+b,{word,1,1},{1,0,0});
+            s.cursor=std::max(s.cursor,distant+word+sl);
+          }
         }
         capture+=word;
       }

@@ -1164,20 +1164,21 @@ void CModelRuntime::upload_binding_impl(
     if (binding.layout == BindingLayout::Fp16MxmActivationPlanar
         && is_16bit_float(binding.element_type)
         && binding.slices.size() == 4) {
+        const std::size_t width = hardware_.bytes_per_word;
         for (std::size_t row = 0; row < rows; ++row) {
             for (std::size_t k = 0; k < columns; ++k) {
                 const std::size_t address = static_cast<std::size_t>(binding.base_row)
-                    + (k / 32) * rows + row;
+                    + ((k / width) * rows + row) * row_stride;
                 const std::size_t offset = (row * columns + k) * 2;
                 for_each_binding_hemisphere(binding, [&](Hemisphere hemisphere) {
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[0], address,
-                        k % 32, data[offset]);
+                        k % width, data[offset]);
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[1], address,
-                        k % 32, data[offset + 1]);
+                        k % width, data[offset + 1]);
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[2], address,
-                        k % 32, data[offset]);
+                        k % width, data[offset]);
                     write_binding_sram_byte(system_, binding, hemisphere, binding.slices[3], address,
-                        k % 32, data[offset + 1]);
+                        k % width, data[offset + 1]);
                 });
             }
         }
@@ -1746,18 +1747,20 @@ std::vector<std::uint8_t> CModelRuntime::download_binding(
     if (binding.layout == BindingLayout::Fp16MxmActivationPlanar
         && is_16bit_float(binding.element_type)
         && binding.slices.size() == 4) {
+        const std::size_t width = hardware_.bytes_per_word;
+        const auto hemisphere = single_binding_hemisphere(binding);
         std::vector<std::uint8_t> result(
             static_cast<std::size_t>(binding.byte_size));
         for (std::size_t row = 0; row < rows; ++row) {
             for (std::size_t column = 0; column < columns; ++column) {
                 const std::size_t address =
                     static_cast<std::size_t>(binding.base_row)
-                    + (column / 32) * rows + row;
+                    + ((column / width) * rows + row) * row_stride;
                 const std::size_t offset = (row * columns + column) * 2;
-                result[offset] = read_binding_sram_byte(system_, binding, Hemisphere::East,
-                    binding.slices[0], address, column % 32);
-                result[offset + 1] = read_binding_sram_byte(system_, binding, Hemisphere::East,
-                    binding.slices[1], address, column % 32);
+                result[offset] = read_binding_sram_byte(system_, binding, hemisphere,
+                    binding.slices[0], address, column % width);
+                result[offset + 1] = read_binding_sram_byte(system_, binding, hemisphere,
+                    binding.slices[1], address, column % width);
             }
         }
         return result;
@@ -2186,7 +2189,8 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
                 throw std::invalid_argument("common page load precedes physical SRAM reuse or the preceding page's release");
         }
     }
-    const auto packetLaunches = validate_common_transport_packet_links(program);
+    std::set<std::uint32_t> indexedLaunches;
+    const auto packetLaunches = validate_common_transport_packet_links(program, &indexedLaunches);
     const auto pageLoads = build_common_page_load_ranges(program);
     struct Segment {
         std::size_t count, target, pc;
@@ -2225,6 +2229,7 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
     if (program.transport_overlap_protocol) calendar.emplace(program);
     std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> layoutData;
     CommonPageStorageValidator storageProof(program);
+    const bool stagedReads = program.transport_overlap_protocol && frozen_page_program(program);
     for (auto& page : common_transports_) {
         std::map<std::size_t, std::size_t> targets, commits;
         std::vector<std::size_t> leaseQueues;
@@ -2235,6 +2240,14 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
                 [&](const auto& b) { return b.access == BindingAccess::Input && b.index == use.binding_index; });
             if (binding == program.bindings.end())
                 throw std::invalid_argument("common transport has no weight binding");
+            // Only single-owner, dual-side immutable weights qualify. Indexed
+            // transfers, launches containing multiple instances and the
+            // ordinary barrier/queue protocols keep their original timing.
+            page.staged_read = stagedReads && page.instances.size() == 1 &&
+                !indexedLaunches.contains(page.launch_event) &&
+                binding->hemisphere_mask == 3 &&
+                (binding->layout == BindingLayout::W8A16MxmWeightPaired ||
+                 binding->layout == BindingLayout::W8A16MxmWeightStriped);
             auto [data, inserted] = layoutData.try_emplace(use.binding_index);
             if (inserted) data->second.resize(static_cast<std::size_t>(binding->byte_size), 0);
             const auto image = pack_weight_binding_page(*binding, use.page_index, data->second, program.hardware);
@@ -2327,9 +2340,9 @@ void CModelRuntime::configure_common_transport(const BinaryProgram& program)
     common_transports_ = std::move(ordered);
     std::uint32_t previous = 0;
     for (auto& page : common_transports_) {
-        // Only the next page is eligible, after the last page committed
-        // and its clock has resumed. No change to the RX launch tag,
-        // calendar or storage proof. FIFO credits throttle a late lease.
+        // Default DMA release on the logical clock. Only the two-sided
+        // WAIT/idle check in advance_common_transport may stage a read
+        // sooner. The RX lease and SRAM reuse proof never move.
         page.dma_cycle = calendar
             ? calendar->dma_start(previous, page.launch_cycle, page.stop_cycle,
                                   program.hardware.ddr_read_latency_cycles)
@@ -2429,7 +2442,8 @@ void CModelRuntime::advance_common_transport()
         return;
     }
     if (!common_barrier_protocol_) return;
-    for (auto& page : common_transports_) {
+    for (std::size_t index = 0; index < common_transports_.size(); ++index) {
+        auto& page = common_transports_[index];
         if (page.committed) continue;
         if (!page.rx_launched) {
             if (executed_cycles_ < page.dma_cycle) return;
@@ -2445,6 +2459,29 @@ void CModelRuntime::advance_common_transport()
             page.launched = true;
             page.rx_launched = lease;
             return;
+        }
+        // Once both DMA queues have retired every descriptor for this
+        // read, the last vectors may still be in flight through RX/SR/MEM.
+        // Stage exactly the adjacent read behind them in the bounded DMA
+        // FIFOs. Check the actual WAITs before notifying either side: a
+        // later tag must never become a speculative queued notification.
+        // The tag for RX remains owned by the ordered commit loop above.
+        if (page.staged_read && c2c_system_ && page.hemisphere_mask == 3 &&
+            index + 1 < common_transports_.size()) {
+            auto& next = common_transports_[index + 1];
+            if (next.staged_read && !next.launched && next.hemisphere_mask == page.hemisphere_mask &&
+                page.stop_cycle < next.stop_cycle && page.stop_cycle < next.launch_cycle &&
+                next.dma_cycle == page.stop_cycle + 1) {
+                const auto atWait = [&](Hemisphere h) {
+                    return system_.icu().c2c_dma_iq(h).blocked_on_event(next.launch_event) &&
+                           c2c_system_->dma(h).idle();
+                };
+                if (atWait(Hemisphere::East) && atWait(Hemisphere::West)) {
+                    for (auto h : {Hemisphere::East, Hemisphere::West})
+                        system_.icu().notify_tagged(IcuLocation::C2cDma(h), next.launch_event);
+                    next.launched = true;
+                }
+            }
         }
         for (const auto& [queue, vectors] : page.mem_commit_targets) {
             const auto h = static_cast<Hemisphere>(queue / InstructionControlUnit::kMemQueuesPerHemisphere);

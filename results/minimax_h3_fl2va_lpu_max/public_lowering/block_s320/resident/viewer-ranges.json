@@ -1,0 +1,62 @@
+{
+  "Norm 1 + AdaLN": [
+    0,
+    15720
+  ],
+  "56-head Joint Attention + O": [
+    15720,
+    232073
+  ],
+  "Gated residual 1": [
+    232073,
+    234450
+  ],
+  "Norm 2 + AdaLN": [
+    234450,
+    242150
+  ],
+  "W1 + SwiGLU + W2": [
+    242150,
+    499944
+  ],
+  "Gated residual 2": [
+    499944,
+    502504
+  ],
+  "Norm 1 + AdaLN · execution": [
+    8852,
+    15720
+  ],
+  "56-head Joint Attention + O · execution": [
+    21452,
+    232073
+  ],
+  "Gated residual 1 · execution": [
+    232543,
+    234450
+  ],
+  "Norm 2 + AdaLN · execution": [
+    235273,
+    242150
+  ],
+  "W1 + SwiGLU + W2 · execution": [
+    249341,
+    499944
+  ],
+  "Gated residual 2 · execution": [
+    500293,
+    502504
+  ],
+  "Final readback": [
+    502504,
+    537238
+  ],
+  "QKV → O": [
+    161472,
+    180537
+  ],
+  "W1 ↔ W2": [
+    302802,
+    478623
+  ]
+}

@@ -3,12 +3,14 @@
 #include "ftlpu/software/runtime/c2c_weight_pager.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 #include "ftlpu/software/runtime/common_overlap.hpp"
+#include "ftlpu/software/runtime/common_transport_validation.hpp"
 #include "ftlpu/software/runtime/weight_page_builder.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -432,6 +434,39 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
         rejects([&] { preflightLoad(alias); }, "internal SRAM read was mistaken for the incoming weight page");
         alias.address_relocations.back().binding_access = BindingAccess::Input;
         preflightLoad(alias); // The incoming page's own linked read is legal.
+        {
+            auto multiple = alias;
+            const auto relocation = multiple.address_relocations.back();
+            multiple.address_relocations.push_back(relocation);
+            const std::array<std::uint32_t,1> owners{0};
+            auto check = [&](std::uint32_t stop) {
+                CommonPageStorageValidator proof(multiple);
+                proof.validate(stop, aliasQueue, segment.base_row, 1, owners, 257);
+            };
+            check(256);
+            // Only an input for this exact PC and read port participates.
+            auto other = relocation;
+            other.binding_index = 1;
+            other.command_index = std::numeric_limits<std::uint32_t>::max();
+            multiple.address_relocations.push_back(other);
+            check(256);
+            auto& extra = multiple.address_relocations.back();
+            extra.command_index = 0;
+            extra.write_port = true;
+            check(256);
+            extra.write_port = false;
+            extra.transport_queue = true;
+            check(256);
+            extra.transport_queue = false;
+            check(257);
+            try {
+                check(256);
+                throw std::logic_error("accepted ambiguous input at an overlapping PC");
+            } catch (const std::invalid_argument& error) {
+                require(std::string_view(error.what()).find("ambiguous input relocation") != std::string_view::npos,
+                    "common page proof rejected duplicate inputs for the wrong reason");
+            }
+        }
         // A mixed queue can take the Native compatibility loader. Its first
         // Macro runs at L256, so a following Native read really runs after the
         // page-in; the proof must not mistake it for cursor zero and skip it.
@@ -524,11 +559,173 @@ Result run(std::size_t latency, bool cycleZero = false, bool overlap = false,
             0x10001, 0x30001, 516, nextUse));
         futurePager.finalize_schedule(futurePage);
         preflightLoad(futurePage);
+        {
+            // The two PCs read the same two rows with different ownership
+            // windows. Neither the previous interval nor its coverage is a
+            // proof for the next PC, even when the executable is reused.
+            BinaryProgram proofImage;
+            proofImage.hardware = program.hardware;
+            proofImage.queues.push_back({QueueKind::Mem, aliasQueue, {}});
+            proofImage.queues.back().requires_raw_macro = true;
+            auto& commands = proofImage.queues.back().commands;
+            commands = {
+                encode_macro_schedule_command(read, {300, 2, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress}),
+                encode_macro_schedule_command(read, {400, 2, 1, 1, 1, 1, 0, IcuInductionTarget::MemAddress})};
+            for (unsigned pc = 0; pc < 2; ++pc)
+                proofImage.address_relocations.push_back({1 + pc, BindingAccess::Input,
+                    QueueKind::Mem, static_cast<std::uint16_t>(aliasQueue), pc});
+            const std::array<std::uint32_t, 1> owners{0};
+            CommonPageStorageValidator proof(proofImage);
+            std::array<CommonPageLoadRange, 4> loads{};
+            for (std::size_t i = 0; i < loads.size(); ++i) {
+                auto& load = loads[i];
+                load.queue = aliasQueue;
+                load.binding_index = 1 + i / 2;
+                load.row_begin = segment.base_row + 1 - i % 2;
+                load.row_count = 1;
+                load.launch = 260 + 100 * (i / 2);
+                load.stop = load.launch + 20;
+                load.ready = load.launch + 40;
+                load.release = load.ready + 2;
+            }
+            auto verify = [&] {
+                proof.validate(128, aliasQueue, segment.base_row, 2, owners, 260, loads);
+            };
+            verify();
+            ++loads.back().queue;
+            rejects(verify, "a different MEM queue covered a missing row");
+            --loads.back().queue;
+            ++loads.back().ready;
+            rejects(verify, "a late page reused a previous PC's coverage");
+            --loads.back().ready;
+            --loads.back().release;
+            rejects(verify, "a page released on the final issue was treated as live");
+            ++loads.back().release;
+            --loads.front().launch;
+            rejects(verify, "a replacement before release was accepted");
+            ++loads.front().launch;
+            verify();
+        }
         auto unrelated = futurePage;
         unrelated.address_relocations.back().binding_index = 2;
         rejects([&] { preflightLoad(unrelated); }, "a future page for another binding released an unrelated stable operand");
     }
     return result;
+}
+
+// Execute just the two-page prefix. The following native images identify
+// a real HOLD program, but no arithmetic is needed to observe either cut.
+bool staged_dma_before_mem_commit()
+{
+#if defined(FTLPU_EXPERIMENTAL_PAGE_HOLD) && defined(FTLPU_EXPERIMENTAL_VXM_GROUPS)
+    if constexpr (hw::kPhysicalVectorBytes != 320) return false;
+    constexpr std::uint32_t cut = 32, lease = 96, nextCut = 128;
+    constexpr std::uint32_t firstTag = 0x10000, nextTag = firstTag + 1;
+    constexpr auto nextBase = kDdrBase + 0x100000;
+    Ddr4Config config;
+    config.read_latency_cycles = 53;
+    config.read_latency_jitter_cycles = 0;
+    auto system = std::make_unique<C2cDmaSystem>(config);
+    BinaryProgram program;
+    program.common_barrier_protocol = program.transport_overlap_protocol = true;
+    program.max_cycle = kBudget;
+    program.bindings = {binding(), binding()};
+    program.bindings[1].index = 1;
+    // Both owners use exactly the same SRAM. A response for the second
+    // owner can wait in the DMA FIFO but cannot consume the first lease.
+    program.weight_page_uses = {{0, 0, 1, cut, lease, true}, {1, 0, 1, nextCut, kBudget, true}};
+    program.timelines = {{"c2c.window.binding:0.page:0", cut - 1, cut},
+                         {"c2c.window.binding:1.page:0", nextCut - 1, nextCut}};
+    program.native_compute_images.push_back(ftlpu::test::parameter_image(0, 256));
+    VxmCommand command;
+    command.resident.count = 1;
+    command.resident.interval = 8;
+    command.groups.emplace().wave.emplace().slots[2] = {
+        true, unsigned(rtl::VxmOperation::Negate), 17, {WaveSource::Bf16, 15}, {}, false, true, 0};
+    VxmProgram vxm;
+    vxm.runs.push_back({320, command, false});
+    program.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
+                                            encode_vxm_program_image(vxm, 1)});
+    const auto first = image();
+    const std::vector<std::uint8_t> values(first.data.size(), 0x5a);
+    const auto second = pack_weight_binding_page(program.bindings[1], 0, values, program.hardware);
+    C2cWeightPager pager(*system);
+    pager.begin_schedule(program);
+    const auto link = [&](const PackedWeightImage& packed, std::uint64_t base,
+                          std::size_t index, unsigned start, unsigned stop) {
+        C2cWeightPage page;
+        page.bank = 1;
+        for (const auto& s : packed.segments)
+            page.segments.push_back({static_cast<Hemisphere>(s.hemisphere), s.slice,
+                1, s.base_row, 0, base + s.byte_offset, s.vector_count});
+        const std::array<std::size_t, 1> use{index};
+        return pager.schedule(program, page, start, start + 16, stop,
+                              firstTag + index, 0x30000 + index, start, use);
+    };
+    const auto firstFence = link(first, kDdrBase, 0, 4, cut);
+    const auto nextFence = link(second, nextBase, 1, lease, nextCut);
+    pager.finalize_schedule(program);
+    require(frozen_page_program(program) && program.barriers.size() == 2 &&
+            program.weight_page_uses[1].transport_launch_cycle == lease,
+            "dual-side HOLD lost its independent RX lease");
+    auto tooSoon = program;
+    --tooSoon.weight_page_uses[1].transport_launch_cycle;
+    rejects([&] { CModelRuntime(*system).load(tooSoon); },
+            "DMA staging authorized RX before the previous SRAM release");
+
+    CModelRuntime* current = nullptr;
+    bool bothReady = false, verifiedFirst = false;
+    unsigned earlyReads = 0, released = 0;
+    CModelRuntime runtime(*system, [&](auto sinks) {
+        system->tick(sinks);
+        auto& icu = system->chip().icu();
+        const auto logical = current->logical_cycles();
+        const bool committed = current->common_transport_committed(firstTag);
+        const bool staged = current->common_transport_launched(nextTag);
+        // The runtime samples both queues immediately after this callback.
+        // Save that edge, since the notification itself clears blocked_on_event.
+        if (!staged) {
+            const auto ready = [&](Hemisphere h) {
+                return icu.c2c_dma_iq(h).blocked_on_event(nextTag) && system->dma(h).idle();
+            };
+            bothReady = ready(Hemisphere::East) && ready(Hemisphere::West);
+        } else {
+            require(bothReady, "staged a read without two retired DMA queues at the next WAIT");
+        }
+        for (auto h : {Hemisphere::East, Hemisphere::West}) {
+            const auto side = static_cast<std::size_t>(h);
+            const auto& rx = icu.c2c_rx_iq(h);
+            const auto addr = system->dma(h).last_read_request();
+            if (addr && *addr >= nextBase && *addr < nextBase + second.data.size()) {
+                require(staged, "second DDR request preceded its launch");
+                if (!committed && logical <= cut) earlyReads |= 1u << side;
+            }
+            if (staged && (!committed || logical < lease))
+                require(rx.blocked_on_event(nextTag) && rx.issued_count() == firstFence.dma_issues_end[side],
+                        "RX consumed a staged page before commit or lease");
+            if (rx.issued_count() > firstFence.dma_issues_end[side]) {
+                require(committed && logical >= lease, "RX bypassed its common-page dependency");
+                if (rx.issued_count() == nextFence.dma_issues_end[side]) released |= 1u << side;
+            }
+        }
+        if (committed && !verifiedFirst) {
+            require(logical < lease, "test did not separate first commit from second lease");
+            verify_commit(*system, first);
+            verifiedFirst = true;
+        }
+    });
+    current = &runtime;
+    runtime.load(program);
+    initialize_ddr(*system, first);
+    initialize_ddr(*system, second, nextBase);
+    runtime.run_cycles(nextCut + 1);
+    require(earlyReads == 3 && verifiedFirst && released == 3 && runtime.common_transport_committed(nextTag),
+            "missing dual-side DDR requests before commit or RX after the lease");
+    verify_commit(*system, second);
+    return true;
+#else
+    return false;
+#endif
 }
 
 void repeated_load_and_all_of()
@@ -565,6 +762,9 @@ void repeated_load_and_all_of()
     CModelRuntime* current=nullptr;bool sawFirst=false,sawSecond=false,duplicated=false;
     CModelRuntime runtime(*system,[&](auto sinks){
         system->tick(sinks);
+        if (!current->common_transport_committed(0x10001))
+            require(!current->common_transport_launched(0x10002),
+                    "a same-stop all-of page bypassed the preceding commit");
         if(current->common_transport_committed(0x10001) && !duplicated){
             current->notify_common_page_commit(current->execution_generation(),1);
             duplicated=true;
@@ -700,7 +900,12 @@ void reject_distributed_compute()
 int main(int argc,char** argv)
 try {
     const bool calendarsOnly=argc==2 && std::string_view(argv[1])=="--calendars-only";
-    if(argc!=1 && !calendarsOnly)throw std::invalid_argument("expected [--calendars-only]");
+    if (argc == 2 && std::string_view(argv[1]) == "--staged-dma-only") {
+        require(staged_dma_before_mem_commit(), "staged DMA requires MAX with PAGE_HOLD and VXM_COLUMNS");
+        std::cout << "dual-side early DMA and ordered RX lease passed\n";
+        return 0;
+    }
+    if(argc!=1 && !calendarsOnly)throw std::invalid_argument("expected [--calendars-only|--staged-dma-only]");
     BinaryProgram fixed;
     require_fast_compatible(fixed);
     auto bad = fixed;
@@ -730,6 +935,7 @@ try {
         std::cout << "MEM overlap calendar and native image validation passed\n";
         return 0;
     }
+    (void)staged_dma_before_mem_commit();
     repeated_load_and_all_of();
     const auto overlapped = run(3,false,true);
     const auto overlappedLate = run(200,false,true);

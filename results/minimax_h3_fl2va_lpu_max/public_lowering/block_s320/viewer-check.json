@@ -1,0 +1,159 @@
+{
+  "browser": "Edg/159.0.4402.55",
+  "file": "ae2614a7b20a09fb97400bc272f4d00984357cf61d0f0eb008bb274dd69aa85b",
+  "trace_export_to_memory": "f751152cff32f0959a1fea0c18f9e48264f964e5dc93f4176c74a616c725d4cd",
+  "views": [
+    {
+      "index": 0,
+      "tag": "H3 · S320 · Pipeline Viewer / runtime.pipeline.csv",
+      "events": 302216,
+      "core": true,
+      "start": -17042.625,
+      "end": 1153217.625,
+      "tracks": 33,
+      "screen": [
+        [
+          "rulerCanvas",
+          1135,
+          568,
+          35
+        ],
+        [
+          "waveCanvas",
+          1135,
+          622,
+          2456
+        ],
+        [
+          "overviewCanvas",
+          1135,
+          568,
+          5372
+        ]
+      ],
+      "stats": []
+    },
+    {
+      "index": 5,
+      "tag": "H3 · S320 · Pipeline Viewer / runtime.pipeline.csv",
+      "events": 302216,
+      "core": true,
+      "start": 709803,
+      "end": 1031162,
+      "tracks": 33,
+      "screen": [
+        [
+          "rulerCanvas",
+          1135,
+          568,
+          37
+        ],
+        [
+          "waveCanvas",
+          1135,
+          622,
+          1310
+        ],
+        [
+          "overviewCanvas",
+          1135,
+          568,
+          6612
+        ]
+      ],
+      "stats": [
+        "ffn · 含外存 / 净窗口\n\n321,359 / 187,331 拍\nMXM 57.132% / 98.008%\nVXM 2.278% / 3.908%\n有效 MAC 56.209% / 96.425%"
+      ]
+    },
+    {
+      "index": 11,
+      "tag": "H3 · S320 · Pipeline Viewer / runtime.pipeline.csv",
+      "events": 302216,
+      "core": true,
+      "start": 755196,
+      "end": 1006443,
+      "tracks": 33,
+      "screen": [
+        [
+          "rulerCanvas",
+          1135,
+          568,
+          35
+        ],
+        [
+          "waveCanvas",
+          1135,
+          622,
+          1248
+        ],
+        [
+          "overviewCanvas",
+          1135,
+          568,
+          6605
+        ]
+      ],
+      "stats": []
+    },
+    {
+      "index": 8,
+      "tag": "H3 · S320 · Pipeline Viewer / runtime.pipeline.csv",
+      "events": 302216,
+      "core": true,
+      "start": 159587,
+      "end": 409099,
+      "tracks": 33,
+      "screen": [
+        [
+          "rulerCanvas",
+          1135,
+          568,
+          34
+        ],
+        [
+          "waveCanvas",
+          1135,
+          622,
+          2388
+        ],
+        [
+          "overviewCanvas",
+          1135,
+          568,
+          6675
+        ]
+      ],
+      "stats": []
+    },
+    {
+      "index": 12,
+      "tag": "H3 · S320 · Pipeline Viewer / runtime.pipeline.csv",
+      "events": 302216,
+      "core": true,
+      "start": 1103953,
+      "end": 1110324,
+      "tracks": 33,
+      "screen": [
+        [
+          "rulerCanvas",
+          1135,
+          568,
+          37
+        ],
+        [
+          "waveCanvas",
+          1135,
+          622,
+          975
+        ],
+        [
+          "overviewCanvas",
+          1135,
+          568,
+          5913
+        ]
+      ],
+      "stats": []
+    }
+  ]
+}

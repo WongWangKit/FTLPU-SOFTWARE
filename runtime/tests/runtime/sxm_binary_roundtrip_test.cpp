@@ -8,6 +8,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -48,7 +49,7 @@ try {
     program.hardware.mxms_per_hemisphere = 1;
     program.target_abi = lpu_32stream_target_abi(
         program.hardware.mxms_per_hemisphere);
-    program.memory_floors.push_back({1, 7, 8192, 1});
+    program.memory_floors.push_back({1, 7, hw::kSramDepthRows, 1});
     BinaryBinding binding;
     binding.index = 3;
     binding.access = BindingAccess::Internal;
@@ -86,7 +87,7 @@ try {
     require(decoded.memory_floors.size() == 1
             && decoded.memory_floors[0].hemisphere == 1
             && decoded.memory_floors[0].slice == 7
-            && decoded.memory_floors[0].first_free_row == 8192
+            && decoded.memory_floors[0].first_free_row == hw::kSramDepthRows
             && decoded.memory_floors[0].bank == 1,
         "per-slice MEM floor was not preserved");
     require(decoded.queues.size() == 4, "missing SXM queues");
@@ -149,11 +150,27 @@ try {
     auto shallow_sram = decoded;
     shallow_sram.hardware.sram_depth_rows = 1024;
     shallow_sram.target_abi = executable_target_abi(shallow_sram.hardware);
-    runtime.load(shallow_sram);
+    // Distributed AXI addresses are tied to the compiled SRAM geometry.
+    // Legacy transports allow a smaller logical SRAM on the same chip.
+    if constexpr (AxiProfile::distributed && hw::kSramDepthRows != 1024) {
+        bool depth_rejected = false;
+        try {
+            runtime.load(shallow_sram);
+        } catch (const std::invalid_argument& error) {
+            depth_rejected = std::string_view(error.what()).find(
+                "hardware mismatch for sram_depth_rows") != std::string_view::npos;
+        }
+        require(depth_rejected, "distributed AXI accepted a mismatched SRAM depth");
+    } else {
+        runtime.load(shallow_sram);
+    }
+    const auto depth = AxiProfile::distributed ? hw::kSramDepthRows : 1024u;
+    require(system->hardware_configuration().sram_depth_rows == depth,
+        "unexpected SRAM depth after loading the test profile");
     bool row_rejected = false;
     try {
         system->initialize_mem_sram_lane_byte(
-            Hemisphere::East, 0, 0, 1024, 0, 1);
+            Hemisphere::East, 0, 0, depth, 0, 1);
     } catch (const std::out_of_range&) {
         row_rejected = true;
     }

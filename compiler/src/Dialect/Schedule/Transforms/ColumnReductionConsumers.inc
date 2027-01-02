@@ -17,21 +17,36 @@ for(auto [at,op]:issued)if(auto m=llvm::dyn_cast<Mem>(op)) {
       {at,integer(op,"repeat_count"),integer(op,"address"),integer(op,"address_stride"),simple,read});
 }
 auto eastOnly=[&](I id,I cut,I stop,const std::map<I,Mem> &matrix,
-                  const std::map<I,Mem> &writes) {
+                  const std::map<I,Mem> &writes,I matrixRows=0) {
   // Require the matrix's reduction plus one native reader, and a
   // single independent consumer of the feedback. Never modify a public
   // or cross-task result. Use the original times until the final shift.
-  if(!weightPingPong || !planner.splitMxmResults)return false;
+  // The panel form removes only the matrix replica. Cross-page
+  // reductions keep *both* scalar results and their precise write times.
+  const bool matrixOnly=matrixRows>0;
+  if(matrixOnly ? !panel : (!weightPingPong || !planner.splitMxmResults))return false;
   for(I producer:{id-1,id}) {
     const bool scalar=producer==id;
+    if(scalar && matrixOnly)break;
     auto users=consumersByValue.find({producer,0});
     if(users==consumersByValue.end() || users->second.size()!=(scalar?1u:2u) ||
        (!scalar && users->second.front()!=id) || retainedOutputHomes.count({producer,0}) ||
        !last.count({producer,0}))return false;
     I reader=users->second.back();
     if(reader<=id || reader>=I(planner.nodes.size()) || last.at({producer,0})!=reader ||
-       !planner.nodes[reader].residentComputeRegion || !stage.count(reader) ||
-       stage.at(reader)<stop || !frames.count(stage.at(reader)))return false;
+       !stage.count(reader) || stage.at(reader)<stop || !frames.count(stage.at(reader)))return false;
+    if(matrixOnly) {
+      const Key key{producer,0};
+      const auto &consumer=planner.nodes[reader];
+      auto ports=tileReaders.find(key);
+      if(publicTileSources.count(key) || ports==tileReaders.end() || ports->second.size()!=2 ||
+         ports->second.front()!=Key{id,0} || ports->second.back()!=Key{reader,0} ||
+         !consumer.function || !consumer.function->hasAttr("ftlpu.column_rows") ||
+         consumer.inputs.empty() || consumer.inputs.front().refs.empty())return false;
+      auto ref=consumer.inputs.front().refs.front();
+      if(ref.node!=producer || ref.output || ref.index ||
+         !consumer.inputs.front().refs.isWholeProducer(ref,matrixRows*word))return false;
+    } else if(!planner.nodes[reader].residentComputeRegion)return false;
     for(I k=producer;k<=reader;++k) {
       const auto &n=planner.nodes[k];
       if(n.deviceTaskDrain || (n.function && n.function->hasAttr("ftlpu.imem_drain_after")))return false;
@@ -41,7 +56,7 @@ auto eastOnly=[&](I id,I cut,I stop,const std::map<I,Mem> &matrix,
     const auto &stores=scalar?writes:matrix;
     for(auto [lane,m]:stores) {
       const bool east=lane<4;
-      const I base=integer(m,"address"),n=scalar?1:word;
+      const I base=integer(m,"address"),n=scalar?1:(matrixOnly?matrixRows:word);
       const I at=integer(m,"cycle");
       if(m->hasAttr("address_binding") || m->hasAttr("runtime_prefetch") ||
          !stores.count(lane^4))return false;
@@ -69,7 +84,7 @@ auto eastOnly=[&](I id,I cut,I stop,const std::map<I,Mem> &matrix,
         }
         if(!hit || !u.read)continue;
         if(!east || u.at<begin || u.at>=end || u.base!=base || pending!=n ||
-           (!scalar && (u.n!=word || u.stride!=1)) ||
+           (!scalar && (u.n!=n || u.stride!=1)) ||
            (scalar && u.n>1 && u.stride!=0))return false;
         ++seen;
       }

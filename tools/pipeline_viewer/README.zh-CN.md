@@ -10,6 +10,12 @@ Pipeline Viewer 是一个无外部依赖的 Canvas 波形工作台，可以查�
 浏览器直接打开 `index.html` 后载入任意一种 CSV。性能分析和流水验证应优先使用
 第一种实际运行 trace。
 
+## 离线打开实测流水
+
+在仓库根目录用 `python tools/pipeline_viewer/standalone.py runtime.pipeline.csv pipeline.html` 生成独立文件。用新版 Edge 或 Chrome 直接打开 `pipeline.html`。CSV 在浏览器的工作线程内边解压边解析。导出实测 CSV 时才写出原始字节。若要对照两种输入方式，可运行 `node tools/pipeline_viewer/standalone_test.cjs runtime.pipeline.csv`。
+
+可选参数 `--ranges ranges.json` 接受名称到半开区间的映射。`--metrics summary.json` 读取 `total`、`net` 两个窗口中各自的 `cycles`、`mxm`、`vxm` 和 `mac`，另读 `pure_wait`、`diagnostic_readback`。`pipeline_sha256` 必须与原始 CSV 一致。指定的区间与 `packages` 中某一段从 `begin` 开始、持续 `total.cycles` 的完整范围一致时，面板还会显示该段的双窗口指标。下方区间分析只覆盖采样周期，其中 Tile 占用还包括等待和在途工作。
+
 ## MoE 逐周期与指令级视图
 
 `cycles.html` 支持打开 MoE 示例输出的 `instructions.cycles.csv` / JSON，

@@ -31,7 +31,8 @@ def inputs(folder):
     return [digest(folder / x) for x in (folder / 'inputs.txt').read_text().splitlines()]
 
 
-def check_disk_replay(opt, config, plan, out, env, legacy_tensor, legacy_stream, logical_inputs=None):
+def check_disk_replay(opt, config, plan, out, env, legacy_tensor, legacy_stream, logical_inputs=None,
+                      resident_interface=None):
     """Each transition runs in a new process. Only allocation sees the Kernel."""
     cmd = [str(opt.resolve()), '--target-config', str(config.resolve()),
            *sxm_args(config), '--mxm-execution', 'ws',
@@ -57,6 +58,8 @@ def check_disk_replay(opt, config, plan, out, env, legacy_tensor, legacy_stream,
             return [line.strip() for line in f if 'ftlpu.schedule.' in line]
 
     binding = ['--logical-input-list', str(logical_inputs)] if logical_inputs else []
+    if resident_interface:
+        binding.extend(['--resident-interface', str(resident_interface.resolve())])
     # A broadcast input must reserve one word per element on both byte planes.
     # Corrupt only the saved Plan in this negative test, never the Kernel.
     text = plan.read_text(encoding='utf-8')
@@ -69,6 +72,8 @@ def check_disk_replay(opt, config, plan, out, env, legacy_tensor, legacy_stream,
         run('ftlpu-plan-to-tensor', bad, 'rejected-scalar.mlir', '--kernel-input', 'kernel.mlir',
             *binding, reject=b'scalar BF16 ingress requires one physical word per logical element')
     run('ftlpu-plan-to-tensor', plan, 'tensor.mlir', '--kernel-input', 'kernel.mlir', *binding)
+    if resident_interface and b'ftlpu.resident_interface' in (out / 'tensor.mlir').read_bytes():
+        raise ValueError('bound Tensor retained a peer path')
     run('ftlpu-tensor-to-schedule', 'tensor.mlir', 'paired.mlir')
     timed = schedule('paired.mlir')
     graph = out / 'graph_plan.json'
@@ -131,7 +136,11 @@ def main():
     for name in ('compile', 'case', 'target-config', 'out'):
         p.add_argument('--' + name, type=Path, required=True)
     p.add_argument('--fresh-plan', action='store_true')
-    p.add_argument('--export', type=Path, help='PyTorch export with model.kernel.mlir and logical_inputs.txt')
+    kernel_source = p.add_mutually_exclusive_group()
+    kernel_source.add_argument('--export', type=Path, help='PyTorch export with model.kernel.mlir and logical_inputs.txt')
+    kernel_source.add_argument('--bound-kernel', type=Path, help='Kernel with embedded logical input file names')
+    p.add_argument('--resident-interface', type=Path, help='Physical constraints for the column interfaces')
+    p.add_argument('--split-affine-rows', action='store_true', help='Choose quarter rows when creating a new Plan')
     p.add_argument('--opt', type=Path, help='also test independent physical Stream replay')
     p.add_argument('--legacy-tensor', type=Path, help='earlier physical Tensor with a Stream graph payload')
     p.add_argument('--legacy-stream', type=Path, help='earlier Stream for the same graph')
@@ -140,7 +149,11 @@ def main():
         p.error('legacy file checks require --opt')
     base, out = args.case.resolve(), args.out.resolve()
     logical_inputs = None
-    if args.export:
+    if args.split_affine_rows and not (args.resident_interface and args.fresh_plan):
+        p.error('--split-affine-rows requires --resident-interface and --fresh-plan')
+    if args.bound_kernel:
+        kernel = args.bound_kernel.read_text(encoding='utf-8')
+    elif args.export:
         logical_inputs = (args.export / 'logical_inputs.txt').resolve(strict=True)
         kernel = (args.export / 'model.kernel.mlir').read_text(encoding='utf-8')
     else:
@@ -158,12 +171,26 @@ def main():
            '--output', 'tasks.json']
     if logical_inputs:
         cmd.extend(['--logical-inputs', str(logical_inputs)])
-    if not args.fresh_plan:
-        cmd.extend(['--input-plan', str(base / 'plan.mlir')])
+    creating = None
+    plan = (out if args.fresh_plan else base) / 'plan.mlir'
+    if args.resident_interface:
+        # Only physical binding reads adjacent programs. Emit a fresh Plan
+        # separately to ensure none of its decisions need the interface.
+        if args.fresh_plan:
+            creating = cmd[:cmd.index('--emit-device-tasks')] + ['--emit-plan', '--output', 'plan.mlir']
+            if logical_inputs:
+                creating.extend(['--logical-inputs', str(logical_inputs)])
+            if args.split_affine_rows:
+                creating.append('--split-affine-rows')
+        cmd.extend(['--resident-interface', str(args.resident_interface.resolve())])
+    if not args.fresh_plan or creating:
+        cmd.extend(['--input-plan', str(plan)])
     env = {k: v for k, v in os.environ.items() if not k.startswith('FTLPU_')}
     env.update(FTLPU_GRAPH_PROGRESS='1', TMP=str(out), TEMP=str(out))
     start = time.perf_counter()
     with (out / 'compile.log').open('wb') as log:
+        if creating:
+            subprocess.run(creating, env=env, cwd=out, stdout=log, stderr=subprocess.STDOUT, check=True)
         subprocess.run(cmd, env=env, cwd=out, stdout=log, stderr=subprocess.STDOUT, check=True)
     elapsed = time.perf_counter() - start
     files = ['tasks.json', 'model.ftlpum', 'graph_plan.json']
@@ -171,13 +198,16 @@ def main():
     same = {name: digest(base / name) == digest(out / name) for name in files}
     same['inputs'] = inputs(base) == inputs(out)
     report = dict(command=cmd, compiler=digest(args.compile), seconds=elapsed, same=same)
+    if creating:
+        report['create_plan'] = creating
+        same['plan.mlir'] = digest(plan) == digest(base / 'plan.mlir')
     if args.opt:
         stage = out / 'stages'
         stage.mkdir()
-        plan = (out if args.fresh_plan else base) / 'plan.mlir'
         (stage / 'kernel.mlir').write_text(kernel, encoding='utf-8')
         report.update(check_disk_replay(args.opt, args.target_config, plan, stage, env,
-                                        args.legacy_tensor, args.legacy_stream, logical_inputs))
+                                        args.legacy_tensor, args.legacy_stream, logical_inputs,
+                                        args.resident_interface))
         if args.legacy_stream:
             report['legacy_stream'] = digest(args.legacy_stream)
         if args.legacy_tensor:

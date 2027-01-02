@@ -10,6 +10,9 @@
 #include <iostream>
 #include <limits>
 #include <set>
+#include <span>
+#include <utility>
+#include <vector>
 #include <stdexcept>
 #include <string_view>
 
@@ -160,14 +163,15 @@ void test_terminal_ports()
     auto& image = p.native_compute_images.back();
     auto v = decode_vxm_program_image(image.words).first;
     auto tail = wave_command();
-    // W20/21 occurs exclusively in the suffix. W30/31 is also used in
+    // W26/27 occurs exclusively in the suffix. W24/25 is also used in
     // the paged prefix and must remain excluded from an early lease.
-    tail.groups->wave->slots[4].rhs.index = 10;
+    // Both pairs are D-port routes on distributed AXI as well as MAX.
+    tail.groups->wave->slots[2].lhs.index = 13;
     v.runs.push_back({stop + 128, tail, false});
     image.words = encode_vxm_program_image(v, rows);
     require(mixed_page_floors(p).size() == 2, "missing terminal stop proof");
     const std::array<std::size_t, 1> q{InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
-    const std::array<std::uint16_t, 2> suffix{20,21}, shared{30,31};
+    const std::array<std::uint16_t, 2> suffix{26,27}, shared{24,25};
     const CommonOverlapCalendar calendar(p);
     calendar.validate(first + 1, stop, q, suffix);
     rejects([&] { calendar.validate(first + 1, stop, q, shared); },
@@ -177,6 +181,60 @@ void test_terminal_ports()
     const CommonOverlapCalendar interior(p);
     rejects([&] { interior.validate(first + 1, stop, q, suffix); },
             "interior column treated as a terminal use");
+}
+
+// Isolate one constraint at a time in the immutable calendar. A validation
+// without MEM destinations is a lower bound, never a transport certificate.
+struct LeaseLimits {
+    std::uint32_t firstRoute;
+    std::uint32_t routeSet;
+    std::uint32_t portsWithFirstRoute;
+};
+
+LeaseLimits lease_limits(const CommonOverlapCalendar& calendar, std::uint32_t cut,
+                         std::uint32_t epoch, std::size_t streamCount,
+                         std::span<const std::size_t> queues,
+                         const CommonOverlapCalendar::Selection& selected)
+{
+    using Entry = std::pair<std::uint32_t, std::uint16_t>;
+    const auto firstUse = [&](std::span<const std::size_t> ports, std::uint16_t stream) {
+        const std::array<std::uint16_t, 1> one{stream};
+        auto available = [&](std::uint32_t at) {
+            try {
+                calendar.validate(at, cut, ports, one);
+                return true;
+            } catch (const std::invalid_argument&) {
+                return false;
+            }
+        };
+        require(available(cut), "calendar probe has no legal upper endpoint");
+        auto lo = epoch, hi = cut;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            if (available(mid)) hi = mid;
+            else lo = mid + 1;
+        }
+        require(available(lo) && (lo == epoch || !available(lo - 1)),
+                "calendar release boundary is not exact");
+        return lo;
+    };
+    require(epoch <= cut && streamCount <= std::numeric_limits<std::uint16_t>::max(),
+            "bad release probe domain");
+    std::vector<Entry> releases;
+    for (std::uint16_t stream = 0; stream < streamCount; ++stream) {
+        const std::array<std::uint16_t, 1> one{stream};
+        try {
+            calendar.validate(cut, cut, {}, one);
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        releases.emplace_back(firstUse({}, stream), stream);
+    }
+    const auto width = selected.streams.size();
+    require(width && releases.size() >= width, "fewer usable routes than selected");
+    std::ranges::sort(releases);
+    return {releases.front().first, releases[width - 1].first,
+            firstUse(queues, releases.front().second)};
 }
 
 void test_mem_lease()
@@ -205,6 +263,10 @@ void test_mem_lease()
         constexpr unsigned last_read = 1024 + 2 * 8;
         require(delayed.launch == last_read + p.hardware.tile_rows &&
                 available.launch == first + 1, "MEM bank or final repeated read lost");
+        const auto limits = lease_limits(calendar, stop, first + 1,
+                                         p.hardware.streams_per_direction, same, delayed);
+        require(limits.firstRoute == first + 1 && limits.routeSet == first + 1 &&
+                limits.portsWithFirstRoute == delayed.launch, "MEM tail attributed to SR");
         calendar.validate(delayed.launch, stop, same, delayed.streams);
         rejects([&] { calendar.validate(delayed.launch - 1, stop, same, delayed.streams); },
                 "loader ignored last-SL MEM drain");
@@ -375,7 +437,154 @@ void test_frozen_fifo()
     bad = full;
     bad.queues.front().index = 1;
     rejects([&] { (void)CommonOverlapCalendar(bad); }, "wrong FIFO hemisphere was accepted");
+    // The valid HOLD timeline contains a full FIFO round trip. These
+    // resource probes place separate return descriptors on that timeline.
+    using B = rtl::BackendOperation;
+    const auto withBackend = [&](unsigned index, B op, unsigned t, bool narrow = false) {
+        auto p = full;
+        auto& image = p.native_compute_images.front();
+        auto decoded = decode_mxm_program_image(image.words);
+        auto& m = decoded.program;
+        decoded.rows = rows;
+        m.result_stream = hw::kWestStreams + index;
+        const auto word = rtl::BackendInstruction{op, 0, narrow}.encode(mxm_program_config(m));
+        m.runs.push_back({MxmStream::Backend, t, repeats, 5, word, 1, true, false});
+        image.words = encode_mxm_program_image(decoded);
+        return p;
+    };
+    const std::array<std::uint16_t,4> port{8, 9, 10, 11};
+    const auto emit = 840u;
+    const auto tail = (rtl::Config{}.columns - 1) * rtl::Config::result_hop +
+                      rtl::Config::backend_latency;
+    const auto released = emit + (rows * repeats - 1) * 5 + tail + common_compute_drain_guard(full.hardware);
+    for (auto op : {B::DirectOut, B::AccOut}) {
+        for (bool narrow : {false, true}) {
+            const CommonOverlapCalendar writes(withBackend(8, op, emit, narrow));
+            writes.validate(0, first, q, port);
+            writes.validate(released, stop, q, port);
+            for (auto sr : port) {
+                const std::array<std::uint16_t,1> one{sr};
+                rejects([&] { writes.validate(released - 1, stop, q, one); },
+                        "lost last MXM backend repeat, column, byte or propagation guard");
+            }
+        }
+        for (auto t : {stop - 2, stop, stop - static_cast<unsigned>(tail)}) {
+            const CommonOverlapCalendar busy(withBackend(8, op, t));
+            rejects([&] { busy.validate(stop, stop, q, port); }, "result in flight at HOLD");
+        }
+        // Enqueue on the first edge after the cut cannot run until resume.
+        CommonOverlapCalendar(withBackend(8, op, stop + 1)).validate(first + 1, stop, q, port);
+    }
+    for (auto op : {B::Store, B::AccStore})
+        CommonOverlapCalendar(withBackend(8, op, stop - 2)).validate(first + 1, stop, q, port);
+    // A later column use of a different byte does not replace the MXM
+    // calendar, and an earlier local store never frees a live VXM operand.
+    const std::array<std::uint16_t,1> vx{30};
+    const CommonOverlapCalendar vxUse(withBackend(28, B::Store, stop - 2));
+    rejects([&] { vxUse.validate(start, stop, q, vx); }, "erased NVX3 use of result SR");
+    // The column result is forward on the certified FIFO path. Its
+    // numerical SRs remain unavailable if a reverse input or a real
+    // MXM return needs either of them.
+    const std::array<std::uint16_t, 2> forward{14, 15};
+    calendar.validate(first + 1, stop, q, forward);
+    for (const bool shared : {false, true}) {
+        auto p = full;
+        auto& image = p.native_compute_images.back();
+        auto [v, n] = decode_vxm_program_image(image.words);
+        auto& cols = v.runs.back().command.groups->wave->slots;
+        cols[4].bf16 = false;
+        cols[4].destination = 4;
+        if (shared) cols[2].lhs = {WaveSource::Fp32, 4};
+        image.words = encode_vxm_program_image(v, n);
+        const CommonOverlapCalendar test(p);
+        if (!shared) {
+            test.validate(first + 1, stop, q, port);
+            continue;
+        }
+        const auto last = start + v.runs.back().command.groups->wave->last(
+            rows * repeats, interval) + common_compute_drain_guard(p.hardware);
+        test.validate(last, stop, q, port);
+        for (const auto sr : port) {
+            const std::array<std::uint16_t, 1> lane{sr};
+            rejects([&] { test.validate(last - 1, stop, q, lane); },
+                    "a forward FP32 result freed a live reverse operand");
+        }
+    }
+    auto withSharedReturn = withBackend(12, B::DirectOut, stop - 2);
+    rejects([&] { CommonOverlapCalendar(withSharedReturn).validate(stop, stop, q, forward); },
+            "forward BF16 result freed a live reverse MXM return");
+    const CommonOverlapCalendar both(withBackend(28, B::DirectOut, stop - 2));
+    rejects([&] { both.validate(stop, stop, q, vx); }, "erased backend use of NVX3 SR");
 #endif
+}
+
+void test_reverse_routes_at_fixed_launch()
+{
+    if constexpr (hw::kPhysicalVectorBytes != 320 || !hw::config::kSxmUseFifo) return;
+    auto p = candidate(false);
+    p.transport_overlap_protocol = true;
+    const auto width = encodableC2cRoutes(p.hardware.c2c_streams_per_direction);
+    if (width != 8 || p.hardware.streams_per_direction != 32) return;
+    auto& image = p.native_compute_images.back();
+    auto [program, tokens] = decode_vxm_program_image(image.words);
+    for (auto& run : program.runs) {
+        auto& graph = run.command.groups.emplace().wave.emplace();
+        constexpr unsigned rhs[] = {7, 10, 11, 12};
+        for (unsigned i = 0; i < 4; ++i)
+            graph.slots[2*i] = {true, 1, issue,
+                {WaveSource::Bf16, 3 + i}, {WaveSource::Bf16, rhs[i]}, true, true, 3 + i};
+    }
+    image.words = encode_vxm_program_image(program, tokens);
+    const CommonOverlapCalendar calendar(p);
+    std::vector<std::size_t> queues;
+    for (unsigned i = 0; i < width; ++i)
+        for (auto h : {Hemisphere::East, Hemisphere::West})
+            queues.push_back(InstructionControlUnit::mem_queue(h, i, 0));
+    const auto wave = calendar.select(stop, 0, queues);
+    require(wave.streams.size() == width && wave.launch == first + 1,
+            "opposite-direction weight IDs did not complete a receive wave");
+    calendar.validate(wave.launch, stop, queues, wave.streams);
+    const auto six = std::span(queues).first(12);
+    const auto prior = calendar.select(stop, 0, six);
+    require(prior.launch == wave.launch && prior.streams.size() == 6 &&
+            std::equal(prior.streams.begin(), prior.streams.end(), wave.streams.begin()),
+            "changed original six routes or their issue time");
+    calendar.validate(prior.launch, stop, queues, prior.streams);
+    auto invalid = wave.streams;
+    invalid.pop_back();
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "unnecessary partial extension of an old lease");
+    invalid = wave.streams;
+    invalid.back() = invalid.front();
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "duplicate endpoint in an extended lease");
+    invalid = wave.streams;
+    invalid.back() = 6;
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "dual-use vector and weight ID was recycled");
+    invalid.back() = 16;
+    rejects([&]{ calendar.validate(wave.launch, stop, queues, invalid); },
+            "recycled a result port");
+    // Any reverse user excludes this ID even in an earlier epoch. Moving
+    // the transfer into an apparent issue gap is outside this proof.
+    const auto conflict = wave.streams.back();
+    const auto bits = isa::encode_mem_instruction(MemInstruction::Read(4, StreamId::West(conflict)));
+    QueueCommand read;
+    read.command = static_cast<isa::EncodedIcuCommand>(isa::IcuCommandOpcode::Instruction);
+    read.instruction_kind = InstructionKind::Mem;
+    read.word_count = 2;
+    read.words[0] = static_cast<std::uint32_t>(bits);
+    read.words[1] = static_cast<std::uint32_t>(bits >> 32);
+    p.queues.push_back({QueueKind::Mem, queues.front(), {encode_macro_schedule_command(read,
+        IcuMacroSchedule{128, 1, 1, 0, 1, 1, 0, IcuInductionTarget::None})}});
+    const CommonOverlapCalendar competing(p);
+    auto other = competing.select(stop, 0, queues);
+    require(other.launch == wave.launch && other.streams.size() == width &&
+            std::ranges::find(other.streams, conflict) == other.streams.end(),
+            "stale reverse route or changed opening");
+    competing.validate(other.launch, stop, queues, other.streams);
+    rejects([&]{ competing.validate(wave.launch, stop, queues, wave.streams); },
+            "accepted route assigned to another physical reader");
 }
 
 void test_timed_drained_leases()
@@ -391,11 +600,28 @@ void test_timed_drained_leases()
     image.words = encode_vxm_program_image(program, tokens);
     const auto release = start + graph.last(rows * repeats, interval)
                        + common_compute_drain_guard(p.hardware);
-    const CommonOverlapCalendar calendar(p);
     std::vector<std::size_t> queues;
     for (auto h : {Hemisphere::East, Hemisphere::West})
         for (unsigned i = 0; i < 9; ++i)
             queues.push_back(InstructionControlUnit::mem_queue(h, i, 0));
+    if constexpr (AxiProfile::distributed) {
+        // D6 and D7 are pinned to W18/19, inside the default W16..19
+        // result range. A full eight-lane wave must wait for the stop.
+        const CommonOverlapCalendar blocked(p);
+        const auto serial=blocked.select(first,0,queues);
+        require(serial.launch==first, "distributed RX borrowed a live result port");
+        blocked.validate(first,first,queues,serial.streams);
+        const std::array<std::uint16_t,1> live{18};
+        rejects([&]{ blocked.validate(first-1,first,queues,live); },
+                "distributed RX ignored permanent result reservation");
+        // Move just this synthetic result range off the eight DMA pins
+        // to exercise the independent, fully timed NVX3 drain below.
+        auto &mxmImage=p.native_compute_images.front();
+        auto decoded=decode_mxm_program_image(mxmImage.words);
+        decoded.program.result_stream=hw::kWestStreams+12;
+        mxmImage.words=encode_mxm_program_image(decoded);
+    }
+    const CommonOverlapCalendar calendar(p);
     const auto before = calendar.select(first, 0, queues);
     require(before.launch < first, "suffix occupied a previous epoch");
     const auto after = calendar.select(stop, 0, queues);
@@ -464,10 +690,24 @@ void test_timed_drained_leases()
     q.requires_raw_macro = true;
     p.queues.push_back(q);
     const CommonOverlapCalendar skewed(p);
-    const auto lease = skewed.select(stop, 0, queues);
+    // W29 is a fixed RX pin on distributed AXI. In a full wave its
+    // propagation guard is longer than the delay3 MEM queue lease.
+    if constexpr (AxiProfile::distributed) {
+        const auto full = skewed.select(stop, 0, queues);
+        require(full.launch == last + common_compute_drain_guard(p.hardware),
+                "full wave ignored the fixed W29 propagation guard");
+        skewed.validate(full.launch, stop, queues, full.streams);
+        rejects([&] { skewed.validate(full.launch - 1, stop, queues, full.streams); },
+                "full wave reused W29 before the propagation guard");
+    }
+    // A single destination can use a different SR. Its only lower
+    // bound here is the last delay3 superlane on the same MEM queue.
+    const auto one = std::span<const std::size_t>(queues).first(1);
+    const auto lease = skewed.select(stop, 0, one);
     require(lease.launch == last + 3 * (p.hardware.tile_rows - 1) + 1,
             "timed lease ignored the last delay3 superlane");
-    rejects([&] { skewed.validate(lease.launch - 1, stop, queues, lease.streams); },
+    skewed.validate(lease.launch, stop, one, lease.streams);
+    rejects([&] { skewed.validate(lease.launch - 1, stop, one, lease.streams); },
             "loader accepted an in-flight delay3 read");
 }
 
@@ -495,6 +735,10 @@ void test_full_width_frozen_lease()
     require(prior.launch == 0, "later full-width reduction blocked an earlier page");
     auto lease = calendar.select(stop, 0, port);
     require(lease.launch == release && !lease.streams.empty(), "wrong full-width NVX3 release");
+    const auto bounds = lease_limits(calendar, stop, first + 1,
+                                     p.hardware.streams_per_direction, port, lease);
+    require(bounds.firstRoute == release && bounds.routeSet == release &&
+            bounds.portsWithFirstRoute == release, "full-width route release not reproduced");
     calendar.validate(lease.launch, stop, port, lease.streams);
     rejects([&] { calendar.validate(lease.launch - 1, stop, port, lease.streams); },
             "full-width frame lost the final propagation guard");
@@ -507,7 +751,7 @@ void test_full_width_frozen_lease()
 // Probe an unlinked paged image without creating a chip, running a session,
 // reading the weights or estimating a DDR completion time. The queue set
 // comes from the same resolved regions as the runtime prefetch planner.
-void inspect_page_leases(const std::filesystem::path& path)
+void inspect_page_leases(const std::filesystem::path& path, bool explain = false)
 {
     const auto p = read_binary_program(path);
     require(p.common_barrier_protocol && p.transport_overlap_protocol &&
@@ -519,7 +763,9 @@ void inspect_page_leases(const std::filesystem::path& path)
     std::set<std::size_t> seen;
     std::size_t failedSelections = 0;
     std::cout << "plan,use,binding,page,bank,rows,queues,previous_release,mem_floor,"
-                 "epoch_floor,launch,stop,available,ready,release,lanes,streams\n";
+                 "epoch_floor,launch,stop,available,ready,release,lanes,streams";
+    if (explain) std::cout << ",first_route,route_set,ports_with_first_route";
+    std::cout << '\n';
     for (std::size_t i = 0; i < plans.size(); ++i) {
         const auto& plan = plans[i];
         require(!plan.pre_execution && plan.runtime_prefetch && !plan.use_indices.empty(),
@@ -569,6 +815,16 @@ void inspect_page_leases(const std::filesystem::path& path)
             continue;
         }
         calendar.validate(lease.launch, cut, queues, lease.streams);
+        LeaseLimits bounds{};
+        if (explain) {
+            const auto epoch = floors.empty() ? 0 : floors.at(cut);
+            require(epoch <= cut, "epoch after stop");
+            bounds = lease_limits(calendar, cut, static_cast<std::uint32_t>(epoch),
+                                  p.hardware.streams_per_direction, queues, lease);
+            const auto combined = std::max<std::uint64_t>(
+                {earliest, bounds.routeSet, bounds.portsWithFirstRoute});
+            require(combined == lease.launch, "route and MEM bounds disagree with selection");
+        }
         if (lease.launch > earliest)
             rejects([&] { calendar.validate(lease.launch - 1, cut, queues, lease.streams); },
                     "calendar accepted an earlier use of the selected ports");
@@ -590,6 +846,9 @@ void inspect_page_leases(const std::filesystem::path& path)
                       << ',' << use.ready_cycle << ',' << use.release_cycle << ',' << lease.streams.size() << ',';
             for (std::size_t k = 0; k < lease.streams.size(); ++k)
                 std::cout << (k ? "|" : "") << lease.streams[k];
+            if (explain)
+                std::cout << ',' << bounds.firstRoute << ',' << bounds.routeSet << ','
+                          << bounds.portsWithFirstRoute;
             std::cout << '\n';
         }
     }
@@ -606,7 +865,11 @@ int main(int argc, char** argv) try {
         inspect_page_leases(argv[1]);
         return 0;
     }
-    require(argc == 1, "usage: nvx3_overlap_test [task0.ftlpu]");
+    if (argc == 3 && std::string_view(argv[1]) == "--explain") {
+        inspect_page_leases(argv[2], true);
+        return 0;
+    }
+    require(argc == 1, "usage: nvx3_overlap_test [[--explain] task0.ftlpu]");
     test_epochs();
     test_fp32_lease();
     test_tail();
@@ -615,6 +878,7 @@ int main(int argc, char** argv) try {
     test_frozen_leases();
     test_frozen_fifo();
     test_timed_drained_leases();
+    test_reverse_routes_at_fixed_launch();
     test_full_width_frozen_lease();
     std::cout << "NVX3 mixed overlap proof passed\n";
     return 0;

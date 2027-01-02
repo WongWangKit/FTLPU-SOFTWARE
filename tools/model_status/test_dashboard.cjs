@@ -13,7 +13,8 @@ const elements = Object.fromEntries([...template.matchAll(/\bid="([^"]+)"/g)].ma
 elements.data.textContent = json;
 const document = {getElementById: id => elements[id]};
 const script = template.match(/<script>([\s\S]*?)<\/script>/)[1];
-vm.runInNewContext(script, {document}, {timeout:5000});
+const boot=hash=>vm.runInNewContext(script,{document,location:{hash},URLSearchParams},{timeout:5000});
+boot("");
 const e = elements;
 const count = () => (e.rows.innerHTML.match(/<tr data-key=/g)||[]).length;
 assert.equal(count(), cases.length);
@@ -93,4 +94,16 @@ assert.match(e.aux.innerHTML,/DeepSeek层型分布/);
 e.archiveTarget.value="LPU-MAX";
 e.archiveTarget.onchange();
 assert.equal(count(),cases.filter(c=>c.data.target.startsWith("LPU-MAX")).length);
-console.log("PASS: summary, dual windows, search, groups, details, sort, empty and reset, auxiliary tables");
+const block=cases.find(c=>c.key==="minimax_h3/H3-BLOCK");
+boot("#case="+encodeURIComponent(block.key));
+assert.ok(e.drawer.open);
+assert.match(e.title.textContent,/H3-BLOCK/);
+assert.match(e.details.innerHTML,/统一回归结果/);
+if(block.dual && block.meta.pipeline?.url) {
+  assert.match(e.details.innerHTML,/档案实测/);
+  assert.ok(e.details.innerHTML.includes(block.meta.pipeline.url));
+}
+e.close.onclick();
+boot("#case=not-a-model");
+assert.ok(!e.drawer.open);
+console.log("PASS: summary, dual windows, search, groups, details, sort, empty and reset, auxiliary tables and offline case links");

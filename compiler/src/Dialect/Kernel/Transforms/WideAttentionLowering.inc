@@ -1,3 +1,6 @@
+// A feedback fold is a symbolic choice. Preserve the pointwise chain
+// when loading a Plan that predates this policy.
+bool panelFeedbackFold=false;
 // A FIFO consumes one physical matrix. Repeating its final source row
 // defines padding in every output word. A zero row is used on one side of
 // a ragged reduction so padded lanes contribute exactly zero.
@@ -237,7 +240,35 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
   for (I b=0; b<batch; ++b) {
     const auto prefix=name+".b"+std::to_string(b);
     auto queries=directQ?Pages{}:featurePages(prefix+".query",q,b,false);
-    auto keys=directK?Pages{}:featurePages(prefix+".key",k,b,false);
+    auto keys=(directK || paddedPanelKeyWords)?Pages{}:featurePages(prefix+".key",k,b,false);
+    if (paddedPanelKeyWords) {
+      // K used to go through two transposes, using a literal +0 row on
+      // the second. Produce exactly those words in the physical upload.
+      // Q still repeats its last feature; the final K tile has no extra rows.
+      if (!panelSoftmaxColumns || directK || flash || causal || sinks || window ||
+          batch!=1 || heads!=1 || kvHeads!=1 || kt<=word || dk<=0 || dk>=word ||
+          !isArgument(k) || !k.sourceContiguous || !k.sourceView.empty() ||
+          k.sourceOffset || k.dtype!="bf16" || k.shape!=V{1,kt,1,dk})
+        throw std::runtime_error("invalid external K reduction word layout");
+      auto flat=k;
+      flat.shape={kt,dk};
+      for (I offset=0;offset<kt;offset+=word) {
+        const I live=std::min(word,kt-offset);
+        // For external tensors sliceColumns(pad=true) materializes the
+        // missing columns as zero bytes. Never trust unused DMA lanes.
+        auto rows=sliceColumns(sliceRows(flat,offset,live),0,word,true);
+        if (!k.hasUnboundPayload()) {
+          if (I(rows.data.size())!=live*word*rows.bytes())
+            throw std::runtime_error("incomplete physical K image");
+          for (I r=0;r<live;++r) {
+            auto end=rows.data.begin()+(r+1)*word*rows.bytes();
+            if (std::any_of(end-(word-dk)*rows.bytes(),end,[](uint8_t x){return x!=0;}))
+              throw std::runtime_error("nonzero reduction padding in physical K image");
+          }
+        }
+        keys.push_back({join(std::move(rows),prefix+".key.t"+std::to_string(offset)+".rows",true)});
+      }
+    }
     auto values=featurePages(prefix+".value",v,b,true);
     const I queryTiles=(qt+word-1)/word,keyTiles=(kt+word-1)/word;
     std::vector<std::vector<Tensor>> outputHeads(queryTiles);
@@ -351,6 +382,7 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
         for (I t=0; t<keyTiles; ++t) {
           auto tile=head+".kv"+std::to_string(t);
           if (!scored && directK) keyWords[t].push_back(reductionRows(k,b,kv,t*word));
+          else if (!scored && paddedPanelKeyWords) keyWords[t].push_back(keys.at(t).at(0));
           else if (!scored) for (I f=0; f<dk; f+=word) {
             auto kPart=headRows(keys[t],kv*dk+f,std::min(word,dk-f),featureName(tile+".k",f,dk),true);
             keyWords[t].push_back(paddedWordTranspose(featureName(tile+".weights",f,dk),kPart,true));
@@ -359,9 +391,14 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
             valueWords[f/word].push_back(headRows(values[t],kv*dv+f,std::min(word,dv-f),featureName(tile+".v",f,dv),true));
         }
       }
-      for (I t=0;t<queryTiles;++t) {
-        std::vector<Tensor> groupScores;
-        std::vector<Tensor> keyMajorTiles;
+      // A complete lookahead KQ^T word is independent of the current
+      // Softmax and PV. Give its storage a real SSA lifetime across both
+      // consumers. Keep the logical K order and the original query tail.
+      const bool advanceQuery = panelQueryPipeline && queryTiles>1 &&
+          count==1 && !scored && !flash && !causal && !sinks && !window &&
+          keyMajor && paddedPanelKeyWords && keyTiles>1 &&
+          fc::plan::canRetainScoreWord(target,kt,dk,qt,panelFeedbackFold);
+      auto bindQuery=[&](I t) {
         // Stage the whole wave before any QK issue. A mask or a FIFO
         // transpose between products breaks adjacent MXM allocation.
         Pages queriesByHead(count);
@@ -375,6 +412,29 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
             queryWords.push_back(paddedWordTranspose(featureName(tile+".activation",f,dk),part,false));
           }
         }
+        const I queryRows=std::min(word,qt-t*word);
+        if(panelSoftmaxColumns && queryRows<word) {
+          // nativePanelReads fills unused RHS columns by repeating the
+          // final query row. Expose that existing physical read to the
+          // column ALU. Never pad K/V or extend the softmax reduction.
+          if(!keyMajor || count!=1 || scored || causal || flash || t+1!=queryTiles)
+            throw std::runtime_error("unsupported query tail for column softmax");
+          for(auto &a:queriesByHead.front()) {
+            if(a.shape!=V{queryRows,word} || a.dtype!="bf16" || a.external())
+              throw std::runtime_error("expected resident BF16 query rows");
+            const auto last=sliceRows(a,queryRows-1,1);
+            for(I r=queryRows;r<word;++r)a.refs.append(last.refs,0,word);
+            a.shape[0]=word;
+          }
+        }
+        return queriesByHead;
+      };
+      Pages preparedScores;
+      for (I t=0;t<queryTiles;++t) {
+        std::vector<Tensor> groupScores;
+        std::vector<Tensor> keyMajorTiles;
+        const I queryRows=std::min(word,qt-t*word);
+        auto queriesByHead=preparedScores.empty() ? bindQuery(t) : Pages{};
         // Keep the peer heads of one KV page adjacent so that they can
         // multicast its activation words. Retain key order within each head.
         auto label=[&](I i) {return prefix+".h"+std::to_string(first+i)+".q"+std::to_string(t);};
@@ -395,7 +455,11 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
         // the max pass. PV still accumulates consecutive panels on NMX2.
         const bool recompute=flash && keyTiles>1 && kt*count>bankRows;
         Pages panels;
-        if (scored) {
+        if (!preparedScores.empty()) {
+          if (!advanceQuery || !t || I(preparedScores.size())!=keyTiles)
+            throw std::runtime_error("invalid prefetched query scores");
+          panels.swap(preparedScores);
+        } else if (scored) {
           panels.emplace_back();
           panels.back().swap(nextScores);
         } else if (!recompute) {
@@ -403,7 +467,13 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
           for (I i=0;i<count;++i) for (I j=0;j<keyTiles;++j)
             panels[j][i]=maskScores(qk(i,j,false),panels[j][i],t,j,keyMajor);
         }
-        const I queryRows=std::min(word,qt-t*word);
+        if (advanceQuery && t+1<queryTiles) {
+          auto next=bindQuery(t+1);
+          const auto base=prefix+".h"+std::to_string(first)+".q"+std::to_string(t+1);
+          for(I j=0;j<keyTiles;++j)
+            preparedScores.push_back({wideProduct(base+".qk"+std::to_string(j),
+                                       keysByHead.front().at(j),next.front(),"f32")});
+        }
         std::vector<FlashHead> states(count);
         if (flash) {
           for (I i=0;i<count;++i) states[i].label=label(i)+".softmax.q0";
@@ -427,6 +497,15 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
               consumeFlashPanel(states[i],panels[j][i],j,scale,keyTiles==1,normalize);
             finish(i,normalize);
           }
+        } else if(panelSoftmaxColumns) {
+          // The consumer takes key-major panels directly. Avoid constructing
+          // a dense transposed SSA view and a second joined probability view.
+          if(!keyMajor || count!=1 || I(panels.size())!=keyTiles)
+            throw std::runtime_error("missing key-major score panels");
+          for(auto &panel:panels) keyMajorTiles.push_back(std::move(panel.front()));
+          std::vector<Tensor> packed;
+          lowerPlanarRowSoftmax(label(0)+".softmax",nullptr,scale,&packed,&keyMajorTiles,kt);
+          for(auto &part:packed)states[0].probabilities.push_back(sliceRows(part,0,queryRows));
         } else {
           for (I i=0;i<count;++i) {
             std::vector<Tensor> scores;
@@ -453,14 +532,14 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
                 }
               }
               std::vector<Tensor> keysForHead{keyMajorTiles.at(i)};
-              lowerPlanarRowSoftmax(label(i)+".softmax",groupScores[i],scale,
+              lowerPlanarRowSoftmax(label(i)+".softmax",&groupScores[i],scale,
                                     &states[i].probabilities,&keysForHead);
             }
           } else {
             auto scores=concat(groupScores);
             if (count>1) scores=join(std::move(scores),label(0)+".softmax.rows",true);
             std::vector<Tensor> packed;
-            lowerPlanarRowSoftmax(label(0)+".softmax",scores,scale,&packed,keyMajor?&keyMajorTiles:nullptr);
+            lowerPlanarRowSoftmax(label(0)+".softmax",&scores,scale,&packed,keyMajor?&keyMajorTiles:nullptr);
             for (I i=0;i<count;++i) for (auto &p:packed)
               states[i].probabilities.push_back(sliceRows(p,i*queryRows,queryRows));
           }

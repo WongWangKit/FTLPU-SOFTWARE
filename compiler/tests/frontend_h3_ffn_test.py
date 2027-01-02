@@ -53,10 +53,9 @@ def checkpoint(weights):
     return config, meta, path
 
 
-def load_fixture(weights, source, crop, block, independent_gate=False, *, rows=320):
-    config, meta, path = checkpoint(weights)
-    width, inner = config["hidden_size"], config["ffn_dim"]
-    with safe_open(str(path), framework="pt") as store:
+def load_ffn_module(path, width, inner, crop, block, independent_gate, *, open_file=safe_open):
+    """Build the same two W8 projections from an authenticated full shard or subset."""
+    with open_file(str(path), framework="pt") as store:
         prefix = "transformer_blocks.0.ff."
         first = store.get_tensor(prefix + "net.0.proj.weight")
         last = store.get_tensor(prefix + "net.2.weight")
@@ -67,8 +66,14 @@ def load_fixture(weights, source, crop, block, independent_gate=False, *, rows=3
             width, h = 320, 576
             first = torch.cat((first[:h, :width], first[inner:inner+h, :width]))
             last = last[:width, :h]
-        module = FeedForward(BlockLinear.from_weight(first, block, independent_halves=independent_gate),
-                             BlockLinear.from_weight(last, block)).eval()
+        return FeedForward(BlockLinear.from_weight(first, block, independent_halves=independent_gate),
+                           BlockLinear.from_weight(last, block)).eval(), width
+
+
+def load_fixture(weights, source, crop, block, independent_gate=False, *, rows=320):
+    config, meta, path = checkpoint(weights)
+    width, inner = config["hidden_size"], config["ffn_dim"]
+    module, width = load_ffn_module(path, width, inner, crop, block, independent_gate)
     x = torch.from_numpy(np.fromfile(source, "<u2")).view(torch.bfloat16)
     if rows <= 0 or x.numel() != rows * width or not torch.isfinite(x).all():
         raise ValueError(f"expected a finite BF16 S{rows} boundary with the selected width")

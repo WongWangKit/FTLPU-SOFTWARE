@@ -383,6 +383,255 @@
       }
     }
   }
+  // Roles in one reusable softmax/FIFO/context region. These preferences
+  // use producer identity and physical planes, never operation names. All
+  // unpreferred candidates still undergo the normal allocation search.
+  struct PanelPortChoice {
+    enum Role { Value, Probability, Normalizer, Conversion, Score, Rows, Partial, Query };
+    Role role;
+    I ordinal;
+  };
+  std::map<Key,PanelPortChoice> panelPorts;
+  // A FIFO drain and the immediately following vector reads coexist.
+  // Meanwhile the previous probability word is read in reverse order
+  // by the raw MXM weight port. Rank only already allocated neighbors:
+  // address and timing legality remain with the ordinary allocators.
+  std::map<Key,std::set<Key>> panelQueuePeers;
+  template<class Product> void indexProbabilityQueues(const Product &product) {
+    const auto words=I(product.inputs.size())/2;
+    for(I j=0;j<words;++j) {
+      auto targets=product.inputs[2*j+1].refs.producers();
+      if(targets.size()!=1)continue;
+      auto key=*targets.begin();
+      auto &near=panelQueuePeers[key];
+      if(j)for(auto previous:product.inputs[2*j-1].refs.producers())
+        near.insert(previous);
+      if(j+1==words)continue;
+      for(auto next:product.inputs[2*j+3].refs.producers()) {
+        const auto &fifo=planner.nodes.at(next.first);
+        if(!fifo.gatheredFifo || fifo.inputs.size()!=1)continue;
+        for(auto converted:fifo.inputs[0].refs.producers())
+          for(const auto &arg:planner.nodes.at(converted.first).inputs)
+            for(auto src:arg.refs.producers())near.insert(src);
+      }
+    }
+  }
+  std::map<Key,std::pair<I,I>> panelLookahead;
+  I panelPairs=0,panelValuePairs=0,panelWidth=0;
+  // Two independent time reductions can share a VXM frame only when
+  // both of the matrix ports and their sources are available together.
+  // Scalar destinations are short, ordered writes into a gather range.
+  // Keep these contiguous. Never reserve a queue for the hint itself.
+  std::map<Key,std::set<Key>> panelCompanions;
+  void indexPanelCompanions(I word) {
+    auto matrix=[&](I id,I rows) {
+      auto &n=planner.nodes[id];
+      if(!n.function || !n.function->hasAttr("ftlpu.column_rows") ||
+         n.outputs.size()!=1 || n.inputs.empty())return false;
+      const auto &t=n.outputs.front();
+      return t.dtype=="f32" && t.shape.size()==2 &&
+             t.shape[0]==rows && t.shape[1]==word;
+    };
+    panelCompanions.clear();
+    for(I i=0;i+3<I(planner.nodes.size());++i) {
+      auto feedback=[&](I a) {
+        if(!matrix(a,word) || !matrix(a+1,1))return false;
+        auto &input=planner.nodes[a+1].inputs.front().refs;
+        return !input.empty() && input.front().node==a && !input.front().output;
+      };
+      if(!feedback(i) || !feedback(i+2))continue;
+      std::set<Key> group={{i,0},{i+2,0}};
+      for(auto a:{i,i+2})
+        for(auto &operand:planner.nodes[a].inputs)
+          for(auto ref:operand.refs.producers())
+            group.insert(ref);
+      for(auto dest:{i,i+2})panelCompanions[{dest,0}]=group;
+      i+=3;
+    }
+  }
+  void indexPanelPorts() {
+    using Role=PanelPortChoice;
+    const auto &mem=s.target.memory();
+    const I depth=std::min<I>(mem.sram_depth_rows,mem.words_per_bank);
+    const I word=mem.bytes_per_word;
+    panelPorts.clear();
+    panelQueuePeers.clear();
+    panelLookahead.clear();
+    panelPairs=panelValuePairs=panelWidth=0;
+    if(!planner.panelQueryPipeline || !planner.panelDirectFifo || weightPingPong ||
+       word<=0 || depth<word || !mem.banks_per_slice)return;
+    I words=0,features=0,chains=0;
+    for(I i=0;i<I(planner.nodes.size());++i) {
+      const auto &n=planner.nodes[i];
+      if(!n.planarBf16Product || n.inputs.empty() || n.outputs.size()!=1)continue;
+      if(n.inputs.size()==2 && n.outputs[0].dtype=="f32") {
+        panelPorts[{i,0}]={Role::Score,i};
+        for(auto q:n.inputs[1].refs.producers())panelPorts[q]={Role::Query,0};
+        continue;
+      }
+      if(n.outputs[0].dtype!="bf16" || n.inputs.size()<4 || n.inputs.size()%2 ||
+         n.outputs[0].shape.size()!=2)continue;
+      ++chains;
+      if(planner.panelFifoQueues)indexProbabilityQueues(n);
+      words=std::max<I>(words,n.inputs.size()/2);
+      features=std::max<I>(features,n.outputs[0].shape[0]);
+      for(I j=0;j<I(n.inputs.size())/2;++j) {
+        const auto &a=n.inputs[2*j],&b=n.inputs[2*j+1];
+        if(a.refs.empty() || b.refs.empty())continue;
+        for(auto src:a.refs.producers())panelPorts[src]={Role::Value,j};
+        for(auto src:b.refs.producers()) {
+          panelPorts[src]={Role::Probability,j};
+          const auto &f=planner.nodes.at(src.first);
+          if(!f.gatheredFifo || f.inputs.empty())continue;
+          for(auto x:f.inputs.front().refs.producers()) {
+            panelPorts[x]={Role::Conversion,j};
+            const auto &alu=planner.nodes.at(x.first);
+            for(const auto &in:alu.inputs)
+              for(auto r:in.refs.producers()) {
+                auto &t=planner.nodes.at(r.first).outputs.at(r.second);
+                if(t.dtype=="f32")panelPorts[r]={t.shape[0]==1?Role::Normalizer:Role::Rows,j};
+              }
+          }
+        }
+      }
+    }
+    if(words<=0 || features<=0 || features>word)return;
+    indexPanelCompanions(word);
+    // For a previous query's scale/max train only, prefer homes outside
+    // the immediately preceding independent QK wave. Timing permission is
+    // still decided by the physical calendar after placement.
+    // Short queues have a bank per active query. When sharing those
+    // banks, favor the FIFO train unless the basic residency bound is
+    // exceeded and the extra score generation needs a separate home.
+    const I singleFormat=fc::plan::panelQueryWords(s.target,words*word,features);
+    if(planner.mxmBufferOverlap &&
+       (chains<=mem.banks_per_slice || chains>singleFormat)) {
+      auto score=[&](I id) {
+        auto it=panelPorts.find({id,0});
+        return it!=panelPorts.end() && it->second.role==Role::Score;
+      };
+      for(I begin=0;begin<I(planner.nodes.size());) {
+        if(!score(begin)){++begin;continue;}
+        I next=begin;
+        while(score(next))++next;
+        for(I i=next;i+1<I(planner.nodes.size());i+=2) {
+          auto &scale=planner.nodes[i],&feedback=planner.nodes[i+1];
+          if(scale.inputs.empty() || scale.inputs.front().refs.empty() ||
+             feedback.inputs.size()!=1 || feedback.inputs.front().refs.empty() ||
+             feedback.inputs.front().refs.front().node!=i ||
+             !scale.function || !scale.function->hasAttr("ftlpu.column_rows") ||
+             !feedback.function || !feedback.function->hasAttr("ftlpu.column_rows"))break;
+          auto prior=scale.inputs.front().refs.front().node;
+          if(!score(prior) || prior>=begin)break;
+          panelLookahead[{i,0}]=panelLookahead[{i+1,0}]={begin,next};
+        }
+        begin=next;
+      }
+    }
+    const I banks=mem.banks_per_slice;
+    const auto pairs=[&](I rows){const I cap=banks*(depth/rows);return 1+(words-1)/cap;};
+    panelPairs=std::max<I>(2,pairs(word));
+    panelValuePairs=pairs(features);
+    panelWidth=2*(panelPairs+panelValuePairs)+6;
+    if(panelWidth+3*4>mem.slices_per_hemisphere) {panelWidth=0;return;}
+    for(I i=0;i<I(planner.nodes.size());++i) {
+      auto &n=planner.nodes[i];
+      if(!n.function || !n.function->hasAttr("ftlpu.column_rows") ||
+         n.outputs.empty() || n.outputs[0].dtype!="f32")continue;
+      panelPorts.try_emplace({i,0},PanelPortChoice{
+          n.outputs[0].shape[0]==1?Role::Partial:Role::Rows,i});
+    }
+  }
+  void preferPanelPorts(Key key,I planes,std::vector<Key> &homes) const {
+    if(!panelWidth)return;
+    auto it=panelPorts.find(key);
+    if(it==panelPorts.end())return;
+    const I edge=s.target.memory().slices_per_hemisphere;
+    const I first=edge-panelWidth;
+    const I values=edge-2*panelValuePairs;
+    const I prob=values-2*panelPairs;
+    const auto [role,j]=it->second;
+    using R=PanelPortChoice;
+    const auto rank=[&](Key h) {
+      const I a=h.second,b=a+planes;
+      auto within=[&](I lo,I hi){return a>=lo && b<=hi;};
+      switch(role) {
+        case R::Value:
+          return a==values+2*(j%panelValuePairs)?0:within(values,edge)?1:b<=first?2:3;
+        case R::Probability:
+          return a==prob+2*(j%panelPairs)?0:within(prob,values)?1:b<=first?2:3;
+        case R::Normalizer:
+          return a==first?0:b<=first?1:within(first,prob)?2:3;
+        case R::Conversion:
+          return a==first+4?0:b<=first?1:within(first,prob)?2:3;
+        case R::Score:
+        case R::Query:
+          return b<=first?0:b<=values?1:2;
+        case R::Rows:
+          return b<=first?0:b<=prob?1:b<=values?2:3;
+        case R::Partial:
+          return b<=first?0:b<=prob?1:2;
+      }
+      return 4;
+    };
+    std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){return rank(a)<rank(b);});
+    // Simultaneous score stores and the next wave's raw weight reads
+    // own their MEM port even across banks. A queue nominally reserved
+    // for a later probability is a better score home than a live Q port.
+    if(role==R::Score && planner.mxmBufferOverlap) {
+      std::set<I> hot;
+      for(auto src:planner.nodes.at(key.first).inputs.at(1).refs.producers())
+        if(auto home=cache.find(src);home!=cache.end())
+          for(auto id:slices(home->second))hot.insert(id);
+      std::stable_partition(homes.begin(),homes.end(),[&](Key h){
+        auto at=hot.lower_bound(h.second);
+        return at==hot.end() || *at>=h.second+planes;
+      });
+    }
+    if(auto it=panelLookahead.find(key);it!=panelLookahead.end()) {
+      std::vector<I> occupancy(edge);
+      auto count=[&](Key source) {
+        auto t=cache.find(source);
+        if(t==cache.end())return;
+        for(auto id:slices(t->second))
+          if(id>=0 && id<edge)++occupancy[id];
+      };
+      auto [begin,end]=it->second;
+      for(I i=begin;i<end;++i) {
+        count({i,0});
+        for(auto &input:planner.nodes.at(i).inputs)
+          for(auto src:input.refs.producers())count(src);
+      }
+      auto load=[&](Key home) {
+        I sum=0;
+        for(I a=home.second;a<home.second+planes && a<edge;++a)
+          if(a>=0)sum+=occupancy[a];
+        return sum;
+      };
+      std::stable_sort(homes.begin(),homes.end(),[&](Key a,Key b){return load(a)<load(b);});
+    }
+    if(auto peers=panelQueuePeers.find(key);peers!=panelQueuePeers.end()) {
+      std::set<Key> prior;
+      for(auto src:peers->second)if(auto old=cache.find(src);old!=cache.end())
+        for(auto slice:slices(old->second))
+          prior.emplace(field(old->second,"bank"),slice);
+      std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+        for(I byte=0;byte<planes;++byte)
+          if(prior.count({h.first,h.second+byte}))return false;
+        return true;
+      });
+    }
+    auto group=panelCompanions.find(key);
+    if(group!=panelCompanions.end()) {
+      std::set<I> occupied;
+      for(auto peer:group->second)if(auto home=cache.find(peer); home!=cache.end())
+        for(auto slice:slices(home->second))occupied.insert(slice);
+      std::stable_partition(homes.begin(),homes.end(),[&](Key h) {
+        auto at=occupied.lower_bound(h.second);
+        return at==occupied.end() || *at>=h.second+planes;
+      });
+    }
+  }
   void indexWideWavePorts() {
     widePortPeers.clear();
     const I capacity=wideWaveCapacity(), count=planner.nodes.size();
@@ -411,7 +660,10 @@
           if (i!=j) separate(output,{first+j,0});
           for (Key b:inputs[j]) {
             if (j%2==0) separate(output,b);
-            if (i%2==j%2) for (Key a:inputs[i]) separate(a,b);
+            // Local siblings share the raw RHS bus but need separate
+            // activation queues. Earlier paths assign slots round-robin.
+            if (planner.panelQueryPipeline ? i/2==j/2 : i%2==j%2)
+              for (Key a:inputs[i]) separate(a,b);
           }
         }
       }
@@ -422,7 +674,7 @@
     independentPortPeers.clear();
     prefetchPeers.clear();
     indexMatrixOverlapPorts();
-    indexWideWavePorts();
+    if(!planner.panelQueryPipeline)indexWideWavePorts();
     for(const auto &consumer:planner.nodes) {
       if (consumer.planarBf16Product) {
         if (!planner.mxmBufferOverlap) continue;

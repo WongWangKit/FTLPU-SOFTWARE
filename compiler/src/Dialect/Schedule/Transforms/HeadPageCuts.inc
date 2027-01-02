@@ -1,9 +1,10 @@
-// A frozen ingress is an all-of rendezvous on the compute clock. Keep
-// every logical page and bank release. Only a pending deterministic W8
-// backend may straddle the edge. The linked image must also prove an
-// independent set of transport lanes for each frozen interval.
-void compactHeadPageCuts(bool allowFold=true) {
+// Shared barriers are compacted first. Splitting a pair of independent
+// receivers exposes further slack between a load and its compute. Only
+// revisit that interval after both single-bank cuts have been validated.
+enum class HeadCutStage { Fold, Shared, Independent };
+void compactHeadPageCuts(HeadCutStage stage=HeadCutStage::Fold) {
 #if defined(FTLPU_EXPERIMENTAL_PAGE_HOLD) && defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
+  const bool independent=stage==HeadCutStage::Independent;
   using Op=mlir::Operation*;
   using Tile=fc::schedule::NativeW8TileOp;
   using Line=fc::schedule::TimelineOp;
@@ -29,6 +30,9 @@ void compactHeadPageCuts(bool allowFold=true) {
     I firstFrame=std::numeric_limits<I>::max();
     I width=0;
     std::set<I> bindings,uses;
+    std::set<I> banks;
+    std::vector<Mem> firstIssues;
+    bool carriedLoad=false;
   };
   std::map<I,Cut> cuts;
   std::set<Op> windows;
@@ -39,13 +43,32 @@ void compactHeadPageCuts(bool allowFold=true) {
     const I stop=integer(&op,"end"),width=stop-integer(&op,"start");
     I binding=-1;
     if(!name.consume_back(".page:0") || name.getAsInteger(10,binding) ||
-       stop<width || width<=1 || binding<0)return;
+       stop<width || (independent ? width!=1 : width<=1) || binding<0)return;
     auto &cut=cuts[stop];
     if((cut.width && cut.width!=width) || !cut.bindings.insert(binding).second)return;
     cut.width=width;
     windows.insert(&op);
   }
-  if(cuts.size()<2 || cuts.begin()->second.bindings.size()<2)return;
+  if(cuts.size()<2)return;
+  const I skew=2*(sl-1);
+  const I hazard=std::max(guard+skew,physicalIcuRefill()+WS::hop(0));
+  if(independent) {
+    if(dynamicPageSlices.empty())return;
+    // A narrow panel may never read whole padding lanes. Protect both
+    // hemispheres of every physical page slice, including those lanes.
+    for(auto &op:s.function.front())if(auto m=llvm::dyn_cast<Mem>(op)) {
+      const I t=integer(&op,"cycle");
+      auto next=cuts.upper_bound(t);
+      if(next==cuts.begin())return;
+      auto &[stop,cut]=*std::prev(next);
+      if(op.hasAttr("weight_page")) {
+        if(!dynamicPageSlices.count(m.getSlice()))return;
+        cut.banks.insert(integer(&op,"bank"));
+      }
+      if(t-stop<hazard)cut.firstIssues.push_back(m);
+    }
+    for(const auto &[stop,c]:cuts)if(c.bindings.size()!=1 || c.banks.size()!=1)return;
+  } else if(cuts.begin()->second.bindings.size()<2)return;
   bool timed=false;
   auto at=[](Op op){return integer(op,"cycle");};
   for(auto &op:s.function.front()) {
@@ -72,11 +95,40 @@ void compactHeadPageCuts(bool allowFold=true) {
       }
       const I end=t+(m.getRepeatCount()-1)*I(m.getRepeatInterval())+1+
           (waves-1)*integer(&op,"wave_interval")+(groups-1)*integer(&op,"group_interval");
-      // Every queue completes on all superlanes before the receiver
-      // may own its slice. Include mixed SR flight for ordinary returns.
-      const bool delayed=op.hasAttr("delay3");
-      protect(end+std::max(guard,delayed?3*(sl-1)+1:
-                                        m.getOpcode()=="read"?sl:sl+guard));
+      // HOLD freezes the compute-side wave on every superlane. A
+      // non-receiver WS input queue can keep its skewed tail in flight
+      // after the last issue plus refill. The linker separately checks
+      // C2C lanes and any active page leases. Returns and shared queues
+      // still have to drain across the whole device.
+      const auto delayed=op.getAttrOfType<mlir::BoolAttr>("delay3");
+      const auto sr=m.getPackedStream();
+      const bool weight=op.hasAttr("weight_page") && (sr==24 || sr==26);
+      const bool activation=(sr==30 || sr==31) && m.getRepeatCount()==rows;
+      const bool heldInput=independent && delayed && delayed.getValue() &&
+          waves==1 && groups==1 && m.getOpcode()=="read" && (weight || activation) &&
+          next!=cuts.end() && (!dynamicPageSlices.count(m.getSlice()) ||
+                 !next->second.banks.count(integer(&op,"bank")));
+      const I drain=op.hasAttr("delay3")?3*(sl-1)+1:m.getOpcode()=="read"?sl:sl+guard;
+      protect(end+(heldInput?physicalIcuRefill():std::max(guard,drain)));
+      if(heldInput) {
+        // The cut can move towards any preceding input. Its distance
+        // before compaction cannot bound reuse after the move.
+        // Equal skew cancels. Across a mode change the final SL may
+        // catch up by 2*(SL-1) cycles. Check the queue and the arrival
+        // at the common MXM port, including a possible passive return.
+        for(auto use:next->second.firstIssues) {
+          const I offset=at(use.getOperation())-next->first;
+          const bool same=use.getHemisphere()==m.getHemisphere();
+          const auto d=use->getAttrOfType<mlir::BoolAttr>("delay3");
+          const bool skewed=d && d.getValue();
+          if(same && use.getSlice()==m.getSlice() && integer(use.getOperation(),"bank")==integer(&op,"bank"))
+            protect(end+physicalIcuRefill()+(skewed?0:skew)-offset);
+          if(use.getPackedStream()!=sr+(same?0:s.target.streams().streams_per_direction))continue;
+          const I gap=same && skewed && use.getOpcode()=="read" ?
+              physicalIcuRefill()+WS::hop(m.getSlice())-WS::hop(use.getSlice()):guard+skew;
+          protect(end+gap-offset);
+        }
+      }
     } else if(llvm::isa<fc::schedule::SxmOp>(op)) {
       protect(t+fifo+guard+sl+WS::hop(0));
     } else if(llvm::isa<fc::schedule::NativeVxmFramesOp>(op)) {
@@ -97,6 +149,7 @@ void compactHeadPageCuts(bool allowFold=true) {
            (std::next(next)!=cuts.end() && mac>=std::next(next)->first))return;
         // The carried load and its parameter are in this epoch. Its
         // activation belongs to the next. Preserve both buffer phases.
+        next->second.carriedLoad=true;
         protect(next->first-(integer(&op,"compute_offset")-lead));
       } else {
         const auto mode=op.getAttrOfType<mlir::StringAttr>("backend");
@@ -110,12 +163,17 @@ void compactHeadPageCuts(bool allowFold=true) {
   #include "FoldCaptureSuffix.inc"
   I saved=0;
   std::map<I,I> deltas;
+  I previousStop=0;
   for(const auto &[stop,c]:cuts) {
-    if(c.bindings!=c.uses || c.firstFrame<=c.ready || c.release>=stop)return;
-    const I skip=stop-std::max<I>(1,c.release);
+    if(c.bindings!=c.uses || c.firstFrame<=c.ready || (!independent && c.release>=stop))return;
+    const I skip=(independent && !c.carriedLoad) ? 0 :
+        std::max<I>(0,stop-std::max<I>(1,c.release));
+    if(independent && previousStop && stop-skip-previousStop<hazard)return;
+    previousStop=stop;
     saved+=skip;
     deltas.emplace(stop,saved);
   }
+  if(independent && !saved)return;
   auto map=[&](I t) {
     auto next=deltas.upper_bound(t);
     const I current=t-(next==deltas.begin()?0:std::prev(next)->second);
@@ -149,5 +207,10 @@ void compactHeadPageCuts(bool allowFold=true) {
           (*obj)[field]=map(at);
         }
   s.cursor=map(s.cursor);
+  if(!independent) {
+    #include "IndependentWeightReceivers.inc"
+    if(planner.policies.get("ftlpu.stagger_page_receivers"))
+      compactHeadPageCuts(HeadCutStage::Independent);
+  }
 #endif
 }

@@ -1,0 +1,175 @@
+{
+  "input": "45847a38ae3d5de8bd982bead33ab5ed7bac4e5fb944551c0b0c86b2e3d2bd87",
+  "output": "4ebf3347643428a8e8443b920c7da64fde00071e76f51a04c4c10c690edd29e1",
+  "local": {
+    "count": 1720320,
+    "max_abs": 2.0,
+    "relative_l2": 0.0019728737516558695,
+    "exact_mismatches": 798637,
+    "outside": 267475
+  },
+  "primitive": {
+    "q_projection": {
+      "count": 2293760,
+      "max_abs": 0.03125,
+      "relative_l2": 1.46921033544906e-05,
+      "exact_mismatches": 263,
+      "outside": 0
+    },
+    "q_norm_fixed_input": {
+      "count": 2293760,
+      "max_abs": 0.015625,
+      "relative_l2": 1.7784607628936304e-05,
+      "exact_mismatches": 40,
+      "outside": 0
+    },
+    "k_projection": {
+      "count": 2293760,
+      "max_abs": 0.0625,
+      "relative_l2": 1.6494698746199066e-05,
+      "exact_mismatches": 260,
+      "outside": 0
+    },
+    "k_norm_fixed_input": {
+      "count": 2293760,
+      "max_abs": 0.03125,
+      "relative_l2": 2.5716739324284715e-05,
+      "exact_mismatches": 45,
+      "outside": 0
+    },
+    "v_projection": {
+      "count": 2293760,
+      "max_abs": 0.03125,
+      "relative_l2": 2.1881482710567193e-05,
+      "exact_mismatches": 305,
+      "outside": 0
+    },
+    "qk_fixed_input": {
+      "count": 5734400,
+      "max_abs": 1.9073486328125e-05,
+      "relative_l2": 1.5513395065013913e-07,
+      "exact_mismatches": 3343060,
+      "outside": 0
+    },
+    "softmax_fixed_logits": {
+      "count": 5734400,
+      "max_abs": 1.430511474609375e-06,
+      "relative_l2": 3.3268065538303834e-07,
+      "exact_mismatches": 5018499,
+      "outside": 0
+    },
+    "rounded_softmax_fixed_logits": {
+      "count": 5734400,
+      "max_abs": 0.00048828125,
+      "relative_l2": 2.9780302143839563e-05,
+      "exact_mismatches": 247,
+      "outside": 0
+    },
+    "o_fixed_input": {
+      "count": 1720320,
+      "max_abs": 2.0,
+      "relative_l2": 0.00013574783420501773,
+      "exact_mismatches": 382,
+      "outside": 0
+    }
+  },
+  "changes_from_native": {
+    "fp32_qk": {
+      "context": {
+        "count": 2293760,
+        "max_abs": 0.03125,
+        "relative_l2": 8.102892915705289e-05,
+        "exact_mismatches": 1621,
+        "outside": 191
+      },
+      "output": {
+        "count": 1720320,
+        "max_abs": 0.5,
+        "relative_l2": 0.0002280894268508184,
+        "exact_mismatches": 37384,
+        "outside": 5248
+      }
+    },
+    "torch_softmax": {
+      "context": {
+        "count": 2293760,
+        "max_abs": 0.015625,
+        "relative_l2": 5.394787644299001e-05,
+        "exact_mismatches": 548,
+        "outside": 63
+      },
+      "output": {
+        "count": 1720320,
+        "max_abs": 0.5,
+        "relative_l2": 0.00016436097081304002,
+        "exact_mismatches": 13915,
+        "outside": 1879
+      }
+    },
+    "fp32_pv_same_bf16_p": {
+      "context": {
+        "count": 2293760,
+        "max_abs": 0.015625,
+        "relative_l2": 2.4773693598834676e-05,
+        "exact_mismatches": 149,
+        "outside": 0
+      },
+      "output": {
+        "count": 1720320,
+        "max_abs": 0.25,
+        "relative_l2": 8.96932323446904e-05,
+        "exact_mismatches": 5748,
+        "outside": 657
+      }
+    },
+    "fp32_pv_with_unrounded_p": {
+      "context": {
+        "count": 2293760,
+        "max_abs": 0.125,
+        "relative_l2": 0.001857758475639045,
+        "exact_mismatches": 482027,
+        "outside": 90100
+      },
+      "output": {
+        "count": 1720320,
+        "max_abs": 2.0,
+        "relative_l2": 0.0019721622843454317,
+        "exact_mismatches": 798616,
+        "outside": 267281
+      }
+    },
+    "torch_sdpa_same_qkv": {
+      "context": {
+        "count": 2293760,
+        "max_abs": 0.125,
+        "relative_l2": 0.0018576958468929507,
+        "exact_mismatches": 481979,
+        "outside": 90114
+      },
+      "output": {
+        "count": 1720320,
+        "max_abs": 2.0,
+        "relative_l2": 0.001972545164535718,
+        "exact_mismatches": 798545,
+        "outside": 267313
+      }
+    },
+    "torch_qkv_and_sdpa": {
+      "context": {
+        "count": 2293760,
+        "max_abs": 0.125,
+        "relative_l2": 0.0018581719867894224,
+        "exact_mismatches": 482207,
+        "outside": 90206
+      },
+      "output": {
+        "count": 1720320,
+        "max_abs": 2.0,
+        "relative_l2": 0.001972860072555251,
+        "exact_mismatches": 798639,
+        "outside": 267467
+      }
+    }
+  },
+  "scope": "CPU only, comparisons on a fixed native input. The effects are not additive."
+}

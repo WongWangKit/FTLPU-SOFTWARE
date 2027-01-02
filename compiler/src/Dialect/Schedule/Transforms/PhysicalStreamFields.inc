@@ -872,6 +872,33 @@ void graphFields(PF &f, bool load, mlir::DictionaryAttr &zero, std::set<I> &defe
   columnFlag("column_input_overlap", planner.columnInputOverlap);
   columnFlag("column_pipeline", planner.columnPipeline);
   columnFlag("column_qk", planner.columnQK);
+  columnFlag("panel_softmax_columns", planner.panelSoftmaxColumns);
+  columnFlag("fold_panel_reductions", planner.foldPanelReductions);
+  columnFlag("panel_fifo_overlap", planner.panelFifoOverlap);
+  columnFlag("panel_direct_fifo", planner.panelDirectFifo);
+  columnFlag("padded_panel_key_words", planner.paddedPanelKeyWords);
+  columnFlag("panel_query_pipeline", planner.panelQueryPipeline);
+  columnFlag("panel_banked_columns", planner.panelBankedColumns);
+  columnFlag("panel_fifo_queues", planner.panelFifoQueues);
+  columnFlag("panel_hold_inputs", planner.panelHoldInputs);
+  columnFlag("panel_operand_rows", planner.panelOperandRows);
+  columnFlag("panel_paired_fifo", planner.panelPairedFifo);
+  PF::require(!planner.panelPairedFifo || (planner.panelOperandRows && planner.foldPanelReductions),
+              "paired FIFO capture requires panel operand geometry and folded reductions");
+  PF::require(!planner.panelOperandRows || planner.panelFifoQueues,
+              "panel operand geometry without FIFO queues");
+  PF::require(!planner.panelHoldInputs || planner.panelFifoQueues,
+              "immutable panel lifetime without FIFO queries");
+  PF::require(!planner.panelFifoQueues || (planner.panelBankedColumns &&
+              planner.panelDirectFifo && planner.panelFifoOverlap),
+              "invalid independent FIFO queues in panel stream");
+  PF::require(!planner.panelBankedColumns || (planner.panelQueryPipeline &&
+              s.target.memory().banks_per_slice==2 && ftlpu::hw::kMemBanksPerSlice==2),
+              "invalid independent bank binding in panel stream");
+  PF::require(!planner.panelQueryPipeline || (planner.panelDirectFifo &&
+              planner.panelSoftmaxColumns && planner.foldPanelReductions &&
+              planner.panelFifoOverlap && planner.paddedPanelKeyWords && !planner.columnQK),
+              "incomplete panel query pipeline in bound stream");
   columnFlag("pipelined_columns", planner.pipelinedColumns);
   columnFlag("split_mxm_results", planner.splitMxmResults);
   columnFlag("independent_half_scales", planner.independentHalfScales);

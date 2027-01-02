@@ -33,12 +33,12 @@ INPUTS = {
 }
 
 
-def fixture(weights, inputs):
+def load_attention(weights, *, open_file=safe_open):
     cfg = weights / "config.json"
     if digest(cfg) != "74c11bff524336576096993cbfcdcdc2ef4fa2fa4409df693bdcbc6c666282ae":
         raise ValueError("unexpected DiT config")
     config = json.loads(cfg.read_bytes())
-    with safe_open(str(weights / "diffusion_pytorch_model-00001-of-00014.safetensors"),
+    with open_file(str(weights / "diffusion_pytorch_model-00001-of-00014.safetensors"),
                    framework="pt") as store:
         def load(key):
             value = store.get_tensor(f"transformer_blocks.0.attn.{key}.weight")
@@ -52,6 +52,11 @@ def fixture(weights, inputs):
             projections, [load("norm_q").float(), load("norm_k").float()],
             heads=config["num_attention_heads"], width=config["attention_head_dim"],
             epsilon=config["qk_norm_eps"], frequencies=config["rope_freq_dim"], theta=config["rope_theta"])
+    return model.eval(), config
+
+
+def fixture(weights, inputs, *, open_file=safe_open):
+    model, config = load_attention(weights, open_file=open_file)
     if any(digest(inputs / k) != v for k, v in INPUTS.items()):
         raise ValueError("expected S320 seeded hidden and original three-axis positions")
     pos = torch.from_numpy(np.fromfile(inputs / "positions.f32", "<f4")).reshape(320, 3)
@@ -112,6 +117,8 @@ def compile_attention(args):
         exporter = tools / exporter.name
     settings = dict(target_config=args.target_config.resolve(), icu_compression="raw-macro",
                     sxm_architecture="fifo", mxm_execution="ws")
+    if getattr(args, "projection_paging", None):
+        settings["projection_paging"] = args.projection_paging
     origin = dict(repo="MiniMaxAI/MiniMax-H3", layer=0, revision="12253298adb81e36757eabebb81d2ba1c0cc70cc",
                   tensors=WEIGHTS, boundary="seeded BF16 hidden, packed positions", inputs=INPUTS)
     bundle = out / "bundle"
@@ -148,5 +155,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("weights", "inputs", "target-config", "build-dir", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--projection-paging", help="optional C++ planner policy")
     parser.add_argument("--baseline", type=Path, help="optional comparison only, after compilation")
     compile_attention(parser.parse_args())

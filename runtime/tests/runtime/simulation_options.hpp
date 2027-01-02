@@ -219,10 +219,13 @@ class SessionReport {
 public:
     explicit SessionReport(const ReportOptions& options) : options_(options) {}
 
-    void configure(ModelSession& session, ftlpu::C2cDmaSystem& dma) {
+    void configure(ModelSession& session, ftlpu::C2cDmaSystem& dma,
+                   std::size_t package_index = 0) {
         if (options_.path.empty()) session.enable_execution_trace();
         else {
-            session.enable_online_stats();
+            // The collection mode is fixed before the first load. A new
+            // package resets session statistics and starts its own unit window.
+            if (package_index == 0) session.enable_online_stats();
             dma.chip().start_unit_activity();
             dma.chip().enable_host_profile(options_.profile);
         }

@@ -109,6 +109,8 @@ def catalog(cases=None):
             elif ident == "R06":
                 row["gap"] = ("L14 的压缩 KV、索引与 Engram 尚无统一 FX 入口。"
                               "旧分段构图只保留为诊断，不能计为正式回归。")
+            elif ident == "R07":
+                row["gap"] = "S320 整层实测见用例档案。统一回归尚未接入这条多包执行路径。"
             else:
                 row["gap"] = ("现有解码入口依赖 LPU32 专用夹具，需独立 MAX 夹具。" if code=="DS-D-L14" else
                               "缺少符合该范围的统一回归入口，已有分段结果保留在档案。")

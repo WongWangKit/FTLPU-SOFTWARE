@@ -8,8 +8,8 @@ from frontend_plan_checks import check_rejected, remove_unit, replace_once
 
 def invalid_plans(plan):
     required = {
-        "column_flash": "NVX2 FlashAttention plan mismatch",
-        "column_qk": "NVX2 FlashAttention plan mismatch",
+        "column_flash": "NVX3 FlashAttention plan mismatch",
+        "column_qk": "NVX3 FlashAttention plan mismatch",
         "vxm_qkv_overlap": "incompatible saved QKV overlap policy",
         "vxm_qk_products": "incompatible saved Q/K product policy",
         "vxm_split_results": "incompatible saved MXM result policy",
@@ -26,7 +26,7 @@ def invalid_plans(plan):
            "invalid grouped output pipeline")
 
 
-def check_shapes(opt, target):
+def check_shapes(opt, target, bandwidth=False):
     """Test the MAX paired-page threshold using the same importer as real weights."""
     import sys
     import tempfile
@@ -42,6 +42,8 @@ def check_shapes(opt, target):
     compiler = opt.with_name("ftlpu-compile" + opt.suffix)
     settings = dict(target_config=target.resolve(), icu_compression="raw-macro",
                     sxm_architecture="fifo", mxm_execution="ws")
+    if bandwidth:
+        settings["projection_paging"] = "bandwidth"
     rng = torch.Generator().manual_seed(20261225)
 
     def projection(n, k):
@@ -60,6 +62,12 @@ def check_shapes(opt, target):
             for attr in ("column_qk", "column_flash", "vxm_split_results", "vxm_qkv_overlap"):
                 if ("ftlpu.plan." + attr in plan) != expect_split:
                     raise AssertionError(f"incorrect {attr} for {heads} heads, K={hidden}")
+            if bandwidth:
+                # Narrow projections cannot lend out a second result bus.
+                # The backend must keep the ordinary Plan for those shapes.
+                selected = 'ftlpu.plan.projection_paging = "bandwidth"' in plan
+                if selected != expect_split or (not selected and "ftlpu.plan.projection_paging" in plan):
+                    raise AssertionError(f"incorrect bandwidth eligibility for {heads} heads, K={hidden}")
             # A correct-looking policy on its own did not catch a previous
             # broken split-port contract. Replay both sides of the boundary.
             compile_tasks(compiler, settings, bundle / "bound.kernel.mlir", device)
@@ -72,6 +80,8 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--target-config", type=Path, required=True)
     parser.add_argument("--check-shapes", action="store_true", help="also exercise synthetic MAX projection widths")
+    parser.add_argument("--check-bandwidth", action="store_true",
+                        help="check MAX PAGE_HOLD selection and fallback through the PyTorch frontend")
     args = parser.parse_args()
     folder = args.case.resolve() / "bundle"
     kernel = folder / "bound.kernel.mlir"
@@ -86,6 +96,8 @@ def main():
         check_rejected(command, name, mutation, diagnostic, kernel_input=kernel)
     if args.check_shapes:
         check_shapes(opt, args.target_config)
+    if args.check_bandwidth:
+        check_shapes(opt, args.target_config, bandwidth=True)
 
 
 if __name__ == "__main__":

@@ -3,11 +3,12 @@
 #ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
 #include "GroupBinding.hpp"
 #endif
+#include "CommonBarrierSchedule.hpp"
 #include "CompactWeightStripe.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Analysis/hold_page_traffic.hpp"
 #include "ftlpu/compiler/Dialect/Plan/Analysis/projection_transfer.hpp"
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-#include "ftlpu/vxm/program.hpp"
+#include "ftlpu/compiler/Dialect/Schedule/Transforms/vxm_candidate.hpp"
 #endif
 
 namespace {
@@ -32,16 +33,23 @@ public:
 #include "RotaryTilePipeline.inc"
 #include "PhysicalStreamGraph.inc"
 #include "LoadedPanelPipeline.inc"
+#include "PageReceiveCalendar.inc"
+#include "RecolorColumnInputs.inc"
+#include "PageBridgeRoutes.inc"
 #include "PairedPageIngress.inc"
 #include "ColumnPageReduction.inc"
 #include "TerminalReductionOverlap.inc"
 #include "IndependentPanelPipeline.inc"
 #include "ColumnMatrixReduction.inc"
+#include "PanelQueryPipeline.inc"
+#include "PanelColumnPairs.inc"
 #include "SingleSideHeadReturns.inc"
 #include "ResidentHeadPipeline.inc"
 #include "ProjectionCapturePipeline.inc"
 #include "ElasticPageCuts.inc"
 #include "TerminalActivationOverlap.inc"
+#include "ParallelRowReductions.inc"
+#include "TerminalColumnFrames.inc"
 #include "GroupSchedule.inc"
 #include "ScheduleStreamRegions.inc"
 };

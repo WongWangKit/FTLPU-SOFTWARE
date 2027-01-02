@@ -1,0 +1,146 @@
+{
+  "server": "gpu01",
+  "runner": "2fd9e69fe0e3cc80013ef4d4e36b56ada9314c94f781630fad8038258911e9fe",
+  "archive": "5d7de2cddc3013a43c9149c2f1a9981d55cf6756dfc31985a92a98832987d70e",
+  "source": "02c92615250fb9decb377ab4385af6c514697125e2e1a29b41cf66f7b7aee501",
+  "cases": {
+    "norm": {
+      "width": 1472,
+      "frames": 11,
+      "output": "9763f82ccb620f79b554badd0962953da4a7bf10215c5b3ea6425b3e21886220",
+      "compiler": "66bed95dbfc4836c1967825df3419fae796b2f4209f773b121732d034b659c98",
+      "linked": "ed564f115aeb178024648f95eb7f1859d393cad29db017980bfef0ad7ca47bbf",
+      "image": "ed564f115aeb178024648f95eb7f1859d393cad29db017980bfef0ad7ca47bbf",
+      "package": "af92f65c799d825acf6b283312a41b8d12981a047793dd7a9a5514a76bdb08df",
+      "program": "a8e4d341fce579a16d716d8a58b800b50d755f9a26ac2eac763899e0b344e40f",
+      "trace": "739e17ea9484f39384a984aff40dde4747bc6d7ec1ddbab4e236d25553da5bd0",
+      "seconds": 121.928,
+      "bit_errors": 0,
+      "timing": {
+        "input": 7495,
+        "host_input": 7495,
+        "ddr_load": 0,
+        "invocation": 4526,
+        "ready": 12021,
+        "store": 21582,
+        "end": 33603,
+        "pure_wait": 0,
+        "page_wait_with_arithmetic": 0,
+        "holds": 0,
+        "net": 4526,
+        "mxm_slots": 0,
+        "vxm_slots": 12305,
+        "mxm_ticks": 0,
+        "vxm_ticks": 2494,
+        "vxm_busy": 2963,
+        "simultaneous": 0,
+        "net_idle": 2032,
+        "sxm_ticks": 2102
+      },
+      "total": {
+        "cycles": 12021,
+        "mxm": 0.0,
+        "vxm": 0.06397658264703436,
+        "mac": 0.0
+      },
+      "net": {
+        "cycles": 4526,
+        "mxm": 0.0,
+        "vxm": 0.16992101193106496,
+        "mac": 0.0
+      }
+    },
+    "narrow": {
+      "width": 2688,
+      "frames": 13,
+      "output": "c034e35fbe6c7c6bccb2d0182497b93321616798e46d97db5db4542ce3895bf2",
+      "compiler": "66bed95dbfc4836c1967825df3419fae796b2f4209f773b121732d034b659c98",
+      "linked": "74ee5cf2f709e7776fc44736a54766272dfb45c112f2bc46dbcce6ba6c2b9904",
+      "image": "74ee5cf2f709e7776fc44736a54766272dfb45c112f2bc46dbcce6ba6c2b9904",
+      "package": "3ed4b63cd7a0c954d12ae62a25bddce22ebf0ec7c61e5ae9f5370701f8697858",
+      "program": "1c8bccc92a1d0289e686eee960bd1ed36e854fff2d9c2348c32fb201e878fed4",
+      "trace": "bee6fead0179efdfdd0b61fd0ad54e8d6d074f282f1b6a59f92a35d69c741037",
+      "seconds": 105.71000000000001,
+      "bit_errors": 0,
+      "timing": {
+        "input": 9534,
+        "host_input": 9534,
+        "ddr_load": 0,
+        "invocation": 4932,
+        "ready": 14466,
+        "store": 10669,
+        "end": 25135,
+        "pure_wait": 0,
+        "page_wait_with_arithmetic": 0,
+        "holds": 0,
+        "net": 4932,
+        "mxm_slots": 0,
+        "vxm_slots": 22293,
+        "mxm_ticks": 0,
+        "vxm_ticks": 2758,
+        "vxm_busy": 3326,
+        "simultaneous": 0,
+        "net_idle": 2174,
+        "sxm_ticks": 2884
+      },
+      "total": {
+        "cycles": 14466,
+        "mxm": 0.0,
+        "vxm": 0.09631636250518458,
+        "mac": 0.0
+      },
+      "net": {
+        "cycles": 4932,
+        "mxm": 0.0,
+        "vxm": 0.2825045620437956,
+        "mac": 0.0
+      }
+    },
+    "quarter": {
+      "width": 896,
+      "frames": 6,
+      "output": "942c8d8f36d18302ab7b5d0fb9bba0c3d03b2421ec07b7fa5f1ad999fc5f7db4",
+      "compiler": "66bed95dbfc4836c1967825df3419fae796b2f4209f773b121732d034b659c98",
+      "linked": "4511d4e3681cf06145316432e4b324e162764cfd585b47c4b2cc29a31f0ff977",
+      "image": "4511d4e3681cf06145316432e4b324e162764cfd585b47c4b2cc29a31f0ff977",
+      "package": "c7639234fa729588829c5db8c16775722575ab85f597ae2d2d05e27b2494841d",
+      "program": "abc356909c3365003b35c3d5cf91beb65d4865844a06cff5602e2e5b9885a0dc",
+      "trace": "923656e8d93db1e91fbf13c927ff796c00fc5c6746390824ca45aba1eca40be9",
+      "seconds": 56.297,
+      "bit_errors": 0,
+      "timing": {
+        "input": 12599,
+        "host_input": 12599,
+        "ddr_load": 0,
+        "invocation": 828,
+        "ready": 13427,
+        "store": 4212,
+        "end": 17639,
+        "pure_wait": 0,
+        "page_wait_with_arithmetic": 0,
+        "holds": 0,
+        "net": 828,
+        "mxm_slots": 0,
+        "vxm_slots": 1920,
+        "mxm_ticks": 0,
+        "vxm_ticks": 492,
+        "vxm_busy": 696,
+        "simultaneous": 0,
+        "net_idle": 336,
+        "sxm_ticks": 0
+      },
+      "total": {
+        "cycles": 13427,
+        "mxm": 0.0,
+        "vxm": 0.008937216057198183,
+        "mac": 0.0
+      },
+      "net": {
+        "cycles": 828,
+        "mxm": 0.0,
+        "vxm": 0.14492753623188406,
+        "mac": 0.0
+      }
+    }
+  }
+}

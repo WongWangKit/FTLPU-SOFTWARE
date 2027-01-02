@@ -24,6 +24,27 @@ python tools/run_model_tests.py simulate --build-dir out/dma29o --program $progr
 
 [P9 性能剖析与回归](fast_optimizations.zh-CN.md)记录同一批静态程序在两版 Fast 上的执行耗时和剩余热点。
 
+## Full 加速版与连续模型包
+
+与包含原生 MXM 分组执行的 CModel 配套时，先用相同硬件 JSON、DDR 和实验开关重新构建 runtime。默认 Full 仍会计算数值。`FTLPU_SIM_MXM_THREADS=4` 在主机上并行推进独立阵列。`FTLPU_PACKAGE_TRACE=off` 保留数值输出，`full` 额外导出实际 ICU 和流水。使用 `--stats-json` 时只采集在线指标，详细追踪请另跑一次，省略该选项。
+
+一次 `--package` 可连续传入多组三元参数。下面假设两个相容包的输入清单已包含既有交接引用。每次运行使用新的输出目录。
+
+```bash
+ulimit -s 65536
+export FTLPU_SIM_MXM_THREADS=4 FTLPU_PACKAGE_TRACE=off
+for mode in full fast; do
+  mkdir "$mode"
+  "$runner" --sim-mode "$mode" --stats-json "$mode/stats.json" --package \
+    "$a/model.ftlpum" "$a/launch.txt" "$mode/first" \
+    "$b/model.ftlpum" "$b/launch.txt" "$mode/second"
+done
+```
+
+`SessionReport::configure` 在首包加载前启用在线统计。后续包继续使用该 `ModelSession` 和同一块设备，按包重置计数并保留有效的 DDR 或 SRAM 交接。回归用 H3-Image S320 的 12 个顺序包验证每一段的 Full 和 Fast 设备统计。多包调用不接受单一的 `--logical-macs`，模型数值仍须从 Full 输出独立核验。
+
+对 `Fp16MxmActivationPlanar`，直接上传和回读使用目标字宽、逻辑行步长及绑定半球。`weight_page_builder_test` 以 C2C 打包位置为独立对照，覆盖 32 和 320 字节字宽、西侧单独绑定和非单位步长。LPU32 的分布式 AXI 镜像必须匹配编译时 SRAM 深度。
+
 ## P8 实测
 
 基线为 SOFTWARE 6ba7ba4 与 CMODEL 641f35b 上的本次工作树。Windows x64、MSVC Release、LPU32、500 MHz、mem-buffered SXM、详细 DMA 开、NVX2 关。40 份不同 SHA-256 的设备产物包括 38 个程序和 2 个包，部分来自相同图的不同编译版本。历史库存按目标和输入筛选，13 份旧镜像解码失败，未计为通过。候选中选择小图、KV 不同窗口、完整单层和编译版本组合，未穷举所有历史产物。没有重新部署完整多层模型。

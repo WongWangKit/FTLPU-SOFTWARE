@@ -159,7 +159,10 @@ function show(c){
  $("title").textContent=c.data.id+"　·　"+groupTitle(c.sheet);
  $("sub").textContent="model_status/cases/"+c.key+".json"+(c.from_note?"　·　列表利用率取自计时说明，明细保留原值":"");
  const section=(title,keys)=>'<h3>'+title+'</h3><dl>'+keys.split(" ").map(k=>'<dt>'+esc(heads[fields.indexOf(k)])+'</dt><dd>'+cell(c.data[k],c.meta[k])+'</dd>').join("")+'</dl>';
-  $("details").innerHTML=regressionDetail(c)+section("用例档案　·　测试与复核","scope result review todo progress detail")+
+ const recorded=c.dual && c.meta.pipeline?.url ?
+  '<p class="note">档案实测　含外存 / 净窗口 '+fmt(c.data.total_window)+' / '+fmt(c.data.net_window)+' 拍　'+
+  cell(c.data.pipeline,c.meta.pipeline)+'</p>' : "";
+ $("details").innerHTML=recorded+regressionDetail(c)+section("用例档案　·　测试与复核","scope result review todo progress detail")+
  '<h3>协作登记</h3><dl>'+Object.entries(labels).map(([k,v])=>'<dt>'+esc(v)+'</dt><dd>'+esc(c.tracking[k]||"—")+'</dd>').join("")+'</dl>'+
  section("输入与配置","id model shape target precision")+
  section("数值与性能　·　含外存 / 净窗口","error cosine cycles total_window net_window mxm vxm timing container_kib host_ops")+
@@ -211,7 +214,7 @@ function regressionDetail(c){
  const r=plan?.core.find(x=>x.key===c.key);
  if(!r)return "";
  const issues=[...new Set([...plan.blockers,...r.issues,r.error].filter(Boolean))];
- const fields=[["验收范围",r.contract],["验收项编号",r.id],["数值 / 状态 / 流水 / ICU",["numeric","state","pipeline","icu"].map(k=>states[r.checks[k]]||"未核验").join(" / ")],["本机预检",states[r.readiness]],["功能验收",states[r.result]],["最近执行",r.run?timeLabel(r.run):"尚无执行记录"],["原因",issues.join("\n")||"—"],["目标配置",r.profile],["配置文件",r.config||"—"],["验收项",r.priority+" · "+r.shape],["精度要求",r.precision]];
+ const fields=[["验收范围",r.contract],["验收项编号",r.id],["数值 / 状态 / 流水 / ICU",["numeric","state","pipeline","icu"].map(k=>states[r.checks[k]]||"未核验").join(" / ")],["本机预检",states[r.readiness]],["统一回归结果",states[r.result]],["最近统一回归",r.run?timeLabel(r.run):"尚无统一回归记录"],["原因",issues.join("\n")||"—"],["目标配置",r.profile],["配置文件",r.config||"—"],["验收项",r.priority+" · "+r.shape],["精度要求",r.precision]];
  if(r.run)fields.push(["运行记录","out/model-regression/"+r.run+"/snapshot.json"]);
  const flags=" --profile "+r.profile+(r.build_dir?' --build-dir "'+r.build_dir+'"':'')+(r.config?' --target-config "'+r.config+'"':'');
  const cmd=r.gap?"":'<code class="call">python tools/model_status/regression.py '+(r.readiness==="ready"?"run":"check")+' --case '+esc(r.id+flags)+'</code>';
@@ -248,7 +251,8 @@ function targetCell(r){
  const perf=r.performance;
  return '<td><button class="targetCell" data-key="'+esc(r.key)+'" aria-label="'+esc(r.name+" "+r.profile)+'">'+badge(status)+
  '<span class="code">'+esc(r.id)+'</span><small>'+esc(hint)+(archive?" · "+esc(archive.slice(0,28)):"")+'</small>'+
- localSummary(r)+(perf?'<small>'+fmt(perf.total.cycles)+' / '+fmt(perf.net.cycles)+' 拍</small>':"")+'</button></td>';
+ localSummary(r)+(perf?'<small>'+fmt(perf.total.cycles)+' / '+fmt(perf.net.cycles)+' 拍</small>':
+  r.gap&&c.dual?'<small>档案实测 '+fmt(c.data.total_window)+' / '+fmt(c.data.net_window)+' 拍</small>':"")+'</button></td>';
 }
 function drawMatrix(){
  const byKey=new Map(plan.core.map(r=>[r.key,r]));
@@ -311,6 +315,10 @@ if(plan){
  view("core");
 }
 draw();
+// Opening an offline case link must not depend on a local web server.
+const requested=new URLSearchParams(location.hash.slice(1)).get("case");
+const initial=requested && cases.find(c=>c.key===requested);
+if(initial)show(initial);
 </script>
 </body>
 </html>

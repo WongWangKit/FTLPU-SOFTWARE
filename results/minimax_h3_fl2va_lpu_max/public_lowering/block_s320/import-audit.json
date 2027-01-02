@@ -1,0 +1,46 @@
+{
+  "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+  "launch": "dc803095baf7f49097e036b2e6231493a52d2d19c0910e38c5345a40d9e1b5a8",
+  "fixture": "7e1135715f5af6c7582860e035fc52e772214988a25f4163a2c4ea1f80b2eecf",
+  "reference": "ac38c9e52e8e30d4c7bbaa474c4b15cf190a8d301940134afb1dc13ee61b0fb4",
+  "weights": {
+    "attn.to_q": {
+      "bytes": 38535168,
+      "scales": 391,
+      "stripes": 23,
+      "digest": "9c82fa0640ac7d1790e6f72f130606c44aa46b1a9bfe8873f190a427b78c3839"
+    },
+    "attn.to_k": {
+      "bytes": 38535168,
+      "scales": 391,
+      "stripes": 23,
+      "digest": "eb2ef4bcd5db1f044c47539a7d3c89b5d29b0d1c6ea23c5a9e8c35d0ced74348"
+    },
+    "attn.to_v": {
+      "bytes": 38535168,
+      "scales": 391,
+      "stripes": 23,
+      "digest": "0e67d4c56c5d34dfbf13541cda46d6bd87e7f1b9a936dc161a3f7f618e0b74b7"
+    },
+    "attn.to_out.0": {
+      "bytes": 38535168,
+      "scales": 391,
+      "stripes": 17,
+      "digest": "7b5bed97706db271a40fb14d9691d6a02849fd0208ee3fc751cab6975dfa6528"
+    },
+    "ff.net.0.proj": {
+      "bytes": 154140672,
+      "scales": 1530,
+      "stripes": 90,
+      "digest": "7b4b0c55af7b6cee5110e3492bf36bf2fe886f18accb37702269c179a5f7f4d7"
+    },
+    "ff.net.2": {
+      "bytes": 77070336,
+      "scales": 765,
+      "stripes": 17,
+      "digest": "90c8e3de9d39b60dd961dbc778dae0ae42249886ec6e29192d6f929687316084"
+    }
+  },
+  "w8_bytes": 385351680,
+  "scale_values": 3859
+}

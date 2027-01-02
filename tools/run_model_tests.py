@@ -208,7 +208,11 @@ def render_hardware_header(target, build):
                           'include("${FTLPU_GENERATOR}")\n'
                           'ftlpu_generate_hardware_config("${FTLPU_REQUESTED_CONFIG}" "${FTLPU_CHECK_HEADER}")\n',
                           encoding='utf-8')
-        # Standalone cmake -P does not inherit the configured build's cache.
+        # The DDR timing policy is a CMake build option, not a field
+        # in the target JSON. A stand-alone -P run has no build cache.
+        timing = cache.get('FTLPU_DDR_TIMING')
+        if timing is not None and timing not in ('AUTO', 'BANKED', 'FLAT'):
+            raise ValueError(f'Invalid FTLPU_DDR_TIMING in {build}')
         timing = [f'-D{key}={cache[key]}' for key in ('FTLPU_DDR_TIMING', 'FTLPU_DETAILED_DMA')
                   if key in cache]
         process = subprocess.run([str(cmake), *timing, '-DFTLPU_GENERATOR='+str(generator.resolve()),

@@ -198,6 +198,58 @@ def test_batched_bf16_linear_preserves_leading_dimensions():
     assert kernel.abi["outputs"][0]["kernel_type"] == "tensor<2x3x4x32xbf16>"
 
 
+@pytest.mark.parametrize("input_type", [torch.bfloat16, torch.float32])
+def test_explicit_rounding_in_residual(input_type):
+    class Residual(torch.nn.Module):
+        def forward(self, x, update, gate):
+            if update.dtype != torch.bfloat16:
+                update = update.bfloat16()
+            inc = (gate.float() * update.float()).bfloat16()
+            return (x.float() + inc.float()).bfloat16()
+
+    args = tuple(torch.ones(3, 96, dtype=d) for d in (torch.bfloat16, input_type, torch.bfloat16))
+    src = import_exported_program(torch.export.export(Residual(), args)).source
+    cast = int(input_type == torch.float32)
+    assert src.count('kind="cast"') == cast
+    assert src.count("ftlpu.vector_require_fp32") == 2 + cast
+    assert src.count("-> tensor<3x96xbf16>") == 3 + cast
+    assert src.index('kind="multiply"') < src.index('kind="add"')
+
+
+def test_rounded_rms_with_multiple_observable_edges():
+    class Scale(torch.nn.Module):
+        def forward(self, x, gain, scale, shift):
+            y = torch.nn.functional.rms_norm(x.float(), (96,), gain, 1e-5).bfloat16()
+            y = (y.float() * scale.float()).bfloat16()
+            return (y.float() + shift.float()).bfloat16()
+
+    x = torch.ones(5, 96, dtype=torch.bfloat16)
+    args = (x, torch.ones(96), x.clone(), x.clone())
+    src = import_exported_program(torch.export.export(Scale(), args)).source
+    assert src.count("ftlpu.kernel.rms_norm") == 1
+    assert src.count('kind="multiply"') == src.count('kind="add"') == 1
+    assert src.count("-> tensor<5x96xbf16>") == 4
+
+
+@pytest.mark.parametrize("case", ["broadcast", "shared", "wide", "missing_round"])
+def test_reject_partial_rounding_pattern(case):
+    class Partial(torch.nn.Module):
+        def forward(self, x, y, bias):
+            value = x.float() * y.float()
+            if case == "shared":
+                return value, value.bfloat16()
+            if case == "missing_round":
+                return (value + bias.float()).bfloat16()
+            return value.bfloat16()
+
+    shape = (1, 3, 96) if case == "wide" else (3, 96)
+    x = torch.ones(shape, dtype=torch.bfloat16)
+    y = x[0] if case == "broadcast" else x.clone()
+    ep = torch.export.export(Partial(), (x, y, x.clone()))
+    with pytest.raises(ValueError, match="unsupported ATen operator"):
+        import_exported_program(ep)
+
+
 def test_reject_disconnected_computation():
     ep = torch.export.export(torch.nn.SiLU(), (torch.ones(2, 32),))
     x = next(n for n in ep.graph.nodes if n.op == "placeholder")

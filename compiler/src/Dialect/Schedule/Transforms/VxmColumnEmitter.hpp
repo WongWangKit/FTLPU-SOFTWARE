@@ -350,8 +350,19 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     // A unary full-word FP32 column samples only E, never its mirror.
     const bool eastScore=!binary && !lhs.west && !lhs.access && count==word &&
                          x.getElementType().isF32() && ops.size()==1 && first.getUseImmediate();
-    if((!lhs.both && !eastScore) || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
-       (binary && (!rhs.both || rhs.tokenPartition || !(y.getElementType().isF32() || y.getElementType().isBF16()) ||
+    // A score panel may be owned by either native MXM hemisphere.
+    // Every byte travels on that side's local MEM-to-column route.
+    const bool singleScore=first->getParentOfType<mlir::func::FuncOp>()
+        ->hasAttrOfType<mlir::UnitAttr>("ftlpu.single_score_input");
+    if(singleScore && (ops.size()!=1 || binary || lhs.both || lhs.access || lhs.broadcastRowRepeat ||
+       count>word || first.getReduce() || !first.getUseImmediate() || first.getKind()!="multiply" ||
+       first.getLhs()!=first.getRhs() || !x.getElementType().isF32() || x!=z))
+        return first.emitError("invalid NVX3 single-owner score input");
+    const bool westScore=singleScore && lhs.west;
+    const bool oneSide=first->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_affine") &&
+        !first->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.channel_affine");
+    if((!lhs.both && !eastScore && !singleScore && !oneSide) || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
+       (binary && ((!rhs.both && !oneSide) || rhs.tokenPartition || !(y.getElementType().isF32() || y.getElementType().isBF16()) ||
            y.getDimSize(1)!=word || (y.getDimSize(0)!=1 && y.getDimSize(0)!=count))) ||
        !(x.getElementType().isF32() || x.getElementType().isBF16()) || x.getDimSize(1)!=word || count<1 ||
        count>kVxmResidentMaxCount || z.getDimSize(0)!=(reduce?1:count) ||
@@ -360,11 +371,100 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         return first.emitError("invalid NVX3 planar row geometry ") << x << " " << y << " " << z
            << " lhs " << lhs.both << "/" << lhs.west << " rhs " << rhs.both << "/" << rhs.west << " dst " << out.both << "/" << out.west << " access " << bool(out.access);
     const bool products=first->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_products");
-    const bool pair=products && ops.size()==3;
+    auto function=first->getParentOfType<mlir::func::FuncOp>();
+    const bool affine=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_affine");
+    const bool narrow=affine && first.getKind()=="cast";
+    const bool pair=products && !affine && ops.size()==3;
     llvm::SmallVector<Storage> ports{lhs};
     llvm::SmallVector<mlir::RankedTensorType> types{x};
     if(binary) {ports.push_back(rhs);types.push_back(y);}
-    if(products) {
+    const bool normalized=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.channel_affine");
+    const bool ordered=function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_adds");
+    if(ordered) {
+        if(products || normalized || affine || !binary || reduce || x!=y || x!=z ||
+           !x.getElementType().isF32() || count!=1 || ops.size()<2 || ops.size()>4 ||
+           function.getNumArguments()!=ops.size()+1)
+            return first.emitError("invalid ordered FP32 sum signature");
+        mlir::Value prior=function.getArgument(0);
+        for(unsigned j=0;j<ops.size();++j) {
+            auto op=ops[j];
+            if(op.getKind()!="add" || op.getReduce() || op.getUseImmediate() ||
+               op.getLhs()!=prior || op.getRhs()!=function.getArgument(j+1) ||
+               op.getRhs().getType()!=x || op.getResult().getType()!=x ||
+               !op.getResult().hasOneUse())
+                return op.emitError("ordered sum operand or format mismatch");
+            prior=op.getResult();
+            if(!j)continue;
+            auto p=op->getAttrOfType<mlir::DictionaryAttr>("ftlpu.vector_rhs_placement");
+            if(!p)return op.emitError("missing ordered sum operand");
+            auto st=storageOf(p);
+            if(!st.both || st.tokenPartition)return op.emitError("expected mirrored addend");
+            ports.push_back(st);
+            types.push_back(x);
+        }
+    } else if(normalized) {
+        if(!affine || !products || !binary || reduce || narrow || ops.size()!=4 ||
+           function.getNumArguments()!=5 || x!=z || !z.getElementType().isBF16() ||
+           !(y.getElementType().isF32() || y.getElementType().isBF16()) || y.getDimSize(0)!=1 ||
+           function.getArgument(0)!=first.getLhs() || function.getArgument(1)!=first.getRhs())
+            return first.emitError("invalid normalized column signature");
+        for(unsigned j=0;j<ops.size();++j) {
+            auto op=ops[j];
+            if(op.getKind()!=(j==3?"add":"multiply") || op.getReduce() ||
+               op.getUseImmediate() || !op.getResult().hasOneUse() ||
+               op.getResult().getType().getShape()!=z.getShape() ||
+               (j ? op.getResult().getType()!=z : !op.getResult().getType().getElementType().isF32()))
+                return op.emitError("invalid normalized affine rounding boundary");
+            if(!j)continue;
+            bool left=j==3 && op.getRhs()==ops[j-1]->getResult(0);
+            auto v=op->getOperand(left?0:1);
+            auto t=llvm::cast<mlir::RankedTensorType>(v.getType());
+            auto p=op->getAttrOfType<mlir::DictionaryAttr>(
+                left?"ftlpu.vector_lhs_placement":"ftlpu.vector_rhs_placement");
+            if(v!=function.getArgument(j+1) || !p ||
+               op->getOperand(left?1:0)!=ops[j-1]->getResult(0) ||
+               (j==1 ? t!=first.getResult().getType() : t!=z))
+                return op.emitError("invalid normalized affine operand");
+            auto st=storageOf(p);
+            if(!st.both || st.tokenPartition)return op.emitError("expected planar channel input");
+            ports.push_back(st);
+            types.push_back(t);
+        }
+    } else if(affine) {
+        // Real multiplicand, scale/gate, and addend. All external ports
+        // are sampled only on the edge that executes the instruction.
+        if(!products || reduce || ops.size()!=(narrow?3u:2u) || function.getNumArguments()!=3 ||
+           z.getShape()!=x.getShape() || !z.getElementType().isBF16() ||
+           (narrow?!x.getElementType().isF32():x!=z) || function.getArgument(0)!=first.getLhs() ||
+           !llvm::all_of(ops,[&](auto op){return !op.getReduce() && op.getResult().getType()==z &&
+                                                    op.getResult().hasOneUse();}))
+            return first.emitError("invalid affine column operands");
+        auto mul=ops[ops.size()-2];
+        const bool left=last.getLhs()==mul.getResult();
+        if(last.getKind()!="add" || last.getUseImmediate() ||
+           (left?last.getRhs():last.getLhs())!=function.getArgument(2) ||
+           mul.getKind()!="multiply" || mul.getUseImmediate() ||
+           (narrow ? (!first.getUseImmediate() || first.getLhs()!=first.getRhs() ||
+                      mul.getRhs()!=first.getResult() || mul.getLhs()!=function.getArgument(1))
+                   : (mul.getRhs()!=function.getArgument(1) || !binary)))
+            return first.emitError("invalid affine column DAG");
+        auto append=[&](stream::VxmOp op,bool right)->mlir::LogicalResult {
+            auto placement=op->getAttrOfType<mlir::DictionaryAttr>(
+                right?"ftlpu.vector_rhs_placement":"ftlpu.vector_lhs_placement");
+            if(!placement || op->getOperand(right?1:0).getType()!=z)
+                return op.emitError("missing affine operand placement");
+            auto st=storageOf(placement);
+            // The final skip addend is sampled on stream pair 8 (west).
+            // Packing may switch hemispheres only for mirrored operands.
+            if(st.tokenPartition || (!st.both && !(narrow && op==last && st.west)))
+                return op.emitError("inaccessible affine input");
+            ports.push_back(st);
+            types.push_back(z);
+            return mlir::success();
+        };
+        if((narrow && mlir::failed(append(mul,false))) || mlir::failed(append(last,left)))
+            return mlir::failure();
+    } else if(products) {
         if(!binary || reduce || (!pair && ops.size()!=2) ||
            first.getKind()!="multiply" || !z.getElementType().isBF16() ||
            !x.getElementType().isBF16() || x!=z || y.getShape()!=x.getShape() ||
@@ -402,7 +502,14 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     // replica. It has a separate queue and samples on its own issue edge.
     bool mirrorNormInput=false;
     const auto streamPair=[&](unsigned port)->unsigned {
-        if(mirrorNormInput && port==1)return 8;
+        // The two simultaneous FIFO captures use outward pairs 16/18
+        // and the mirrored return uses 28/30. Keep the scalar FP32 chain
+        // on the mirrored readers between those routes. The third addend
+        // uses the east copy on pair 6, avoiding the FIFO input on 16.
+        if(ordered && port==2)return 6;
+        if((westScore && port==0) || (mirrorNormInput && port==1))return 8;
+        if(oneSide && port<2 && port<ports.size() && !ports[port].both && ports[port].west)
+            return port==0 ? 12 : 10;
         return port<2 ? 2*port : 8+2*(port-2);
     };
     // As with resident streams, keep a complete macro refill before
@@ -413,6 +520,15 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             hw::kIcuMacroReservoirWords*hw::kIcuMacroImemRequestInitiationIntervalCycles+
             hw::kIcuMacroAdmissionLookahead;
         arrival=4;
+        // Give channels with a narrow gain a common sample edge. This lets
+        // the frame packer share the FP32 factor across independent columns.
+        if(normalized && y.getElementType().isBF16()) {
+            for(int64_t slice=0;slice<slices;++slice) {
+                const auto hop=target.transport_latency(target::StreamEndpoint::Mem,
+                    target::StreamEndpoint::VxmInput,target::StreamDirection::West,slice);
+                if(hop)arrival=std::max<int64_t>(arrival,refill+*hop);
+            }
+        }
         for(unsigned port=0;port<ports.size();++port) {
             const int planes=types[port].getElementType().isF32()?4:2;
             for(int i=0;i<planes;++i) {
@@ -430,13 +546,37 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     // tick later for both rounded products to meet at the adder.
     chain.sampleAtIssue=true;
 #endif
-    const Input a{S::Stream,0,x.getElementType().isF32()?F::Fp32:F::Bf16};
-    const Input b{S::Stream,2,y.getElementType().isF32()?F::Fp32:F::Bf16};
+    const Input a{S::Stream,static_cast<uint8_t>(streamPair(0)),x.getElementType().isF32()?F::Fp32:F::Bf16};
+    const Input b{S::Stream,static_cast<uint8_t>(streamPair(1)),y.getElementType().isF32()?F::Fp32:F::Bf16};
     llvm::DenseMap<mlir::Value,Input> available;
     unsigned col=0;
     Input value=a;
     mlir::Value prior=first.getLhs();
-    if(products) {
+    if(ordered) {
+        for(unsigned j=1;j<ports.size();++j)
+            value=chain.step(col++,Op::Add,value,Input{S::Stream,streamPair(j),F::Fp32});
+    } else if(normalized) {
+        Input factor{S::Stream,streamPair(2),F::Fp32};
+        Input scale{S::Stream,streamPair(3),F::Bf16};
+        Input shift{S::Stream,streamPair(4),F::Bf16};
+        value=chain.step(col++,Op::Multiply,a,b);
+        value=chain.step(col++,Op::Multiply,value,factor,F::Bf16);
+        value=chain.step(col++,Op::Multiply,value,scale,F::Bf16);
+        value=last.getLhs()==ops[2]->getResult(0)?
+            chain.step(col++,Op::Add,value,shift,F::Bf16):
+            chain.step(col++,Op::Add,shift,value,F::Bf16);
+    } else if(affine) {
+        // A BF16 column result is rounded before it becomes the
+        // downstream FP32 operand. This must not become a fused FMA.
+        Input scale{S::Stream,streamPair(1),F::Bf16};
+        Input addend{S::Stream,streamPair(2),F::Bf16};
+        if(narrow)value=chain.step(col++,Op::Bypass,a,{},F::Bf16);
+        value=narrow?chain.step(col++,Op::Multiply,scale,value,F::Bf16):
+                     chain.step(col++,Op::Multiply,value,scale,F::Bf16);
+        const bool productFirst=last.getLhs()==ops[ops.size()-2]->getResult(0);
+        value=productFirst?chain.step(col++,Op::Add,value,addend,F::Bf16):
+                           chain.step(col++,Op::Add,addend,value,F::Bf16);
+    } else if(products) {
         value=chain.step(col++,Op::Multiply,a,b,pair?F::Bf16:F::Fp32);
         Input c{S::Stream,streamPair(2),pair?F::Bf16:F::Fp32};
         if(pair) {
@@ -529,12 +669,32 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
 #endif
         const int64_t rows=types[port].getDimSize(0);
         auto view=in.access.value_or(analysis::PlanarReadPlan{rows,1,0,rows,1,0,rows});
-        if(in.broadcastRowRepeat || view.rowChunk<=0 || rows%view.rowChunk || (rows>1 && view.rowStride!=1))
+        const auto cut=in.broadcastTailStart;
+        const auto prefix=cut?cut:count;
+        if((cut && (!in.broadcastRowRepeat || cut<0 || cut>=count)) ||
+           (in.broadcastRowRepeat && (!affine || in.access || rows!=count || in.broadcastRowRepeat<0 ||
+            prefix%in.broadcastRowRepeat || in.broadcastHeadBase!=0 || in.broadcastHeadStride!=1 ||
+            (cut && (types[port].getElementType().isF32() ||
+                     in.physicalRows!=prefix/in.broadcastRowRepeat+1)))))
+            return first.emitError("invalid affine broadcast group");
+        if(view.rowChunk<=0 || rows%view.rowChunk || (rows>1 && view.rowStride!=1))
             return first.emitError("NVX3 rows require contiguous groups or a broadcast row");
         for(int plane=0;plane<(types[port].getElementType().isF32()?4:2);++plane) {
             auto slice=in.slice+plane;
             auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,slice).value();
-            const bool westInput=port>=2 || (mirrorNormInput && port==1);
+            const bool westInput=streamPair(port)>=8;
+            if(in.broadcastRowRepeat) {
+                const auto repeat=in.broadcastRowRepeat;
+                direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop,
+                    slice+(westInput?slices:0),"read",in.base,32+2*streamPair(port)+plane,
+                    repeat,1,0,prefix/repeat,repeat,1,1,1,0,-1,in.bank);
+                // Admission of the second descriptor overlaps the long first
+                // read. It starts at the next cycle on exactly the same port.
+                if(cut)direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop+cut,
+                    slice+(westInput?slices:0),"read",in.base+prefix/repeat,32+2*streamPair(port)+plane,
+                    count-cut,1,0,1,1,0,1,1,0,-1,in.bank);
+                continue;
+            }
             direct_domain_detail::emitMemDomain(r,first.getLoc(),target,sampleEdge-hop,
                 slice+(westInput?slices:0),
                 "read",in.base+view.offset,32+2*streamPair(port)+plane,rows==1?count:view.rowChunk,

@@ -40,9 +40,11 @@ struct Args {
     std::filesystem::path output;
     std::filesystem::path target_config;
     std::filesystem::path kernel_input;
+    std::filesystem::path resident_interface;
     std::filesystem::path logical_input_list;
     bool require_resolved_handoffs=false;
     std::string sxm_architecture;
+    std::string projection_paging;
     std::string pipeline{"ftlpu-verify-kernel"};
     bool explicit_ffn_schedule{false};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
@@ -75,6 +77,7 @@ Args parse_args(int argc, char** argv)
         };
         if (arg == "--input") args.input = next();
         else if (arg == "--kernel-input") args.kernel_input = next();
+        else if (arg == "--resident-interface") args.resident_interface = next();
         else if (arg == "--logical-input-list") args.logical_input_list = next();
         else if (arg == "--require-resolved-handoffs") args.require_resolved_handoffs=true;
         else if (arg == "--output") args.output = next();
@@ -142,6 +145,8 @@ Args parse_args(int argc, char** argv)
                 throw std::runtime_error(
                     "unknown projection-RoPE overlap setting: " + value);
         }
+        else if (arg == "--projection-paging")
+            args.projection_paging = ftlpu::compiler::parseProjectionPaging(next());
         else if (arg == "--mxm-execution") {
             const std::string policy = next();
             auto parsed =
@@ -195,11 +200,12 @@ Args parse_args(int argc, char** argv)
                                  "ftlpu-stream-to-schedule|"
                                  "ftlpu-kernel-to-commands|ftlpu-schedule-to-commands|"
                                  "ftlpu-compress-schedule|ftlpu-verify-schedule|ftlpu-verify-plan|ftlpu-kernel-to-plan|ftlpu-plan-to-tensor|ftlpu-tensor-to-stream|ftlpu-verify-stream|ftlpu-tensor-to-schedule] "
-                                 "[--kernel-input source.mlir] [--logical-input-list parameters.txt (Plan -> Tensor, one path per argument)] "
+                                 "[--kernel-input source.mlir] [--resident-interface edges.json (Plan -> Tensor)] [--logical-input-list parameters.txt (Plan -> Tensor, one path per argument)] "
                                  "[--ffn-schedule tail|fused] "
                                  "[--attention-schedule tail|fused] "
                                  "[--projection-rope-overlap on|off] "
                                  "[--sxm-architecture fifo] "
+                                 "[--projection-paging capacity|bandwidth-uniform|bandwidth-local|bandwidth] "
                                  "[--mxm-execution auto|ws|is] "
                                  "[--icu-compression raw-macro] "
 
@@ -251,11 +257,20 @@ try {
     context.getOrLoadDialect<ftlpu::compiler::command::CommandDialect>();
 
     const bool replayTensor=args.pipeline=="ftlpu-plan-to-tensor";
+    if (!args.resident_interface.empty() && !replayTensor)
+        throw std::runtime_error("--resident-interface only binds physical columns during Plan -> Tensor");
     if (replayTensor && args.kernel_input.empty())
         throw std::runtime_error("Plan replay requires --kernel-input FILE");
     auto module = mlir::parseSourceFile<mlir::ModuleOp>(
         (replayTensor ? args.kernel_input : args.input).string(), &context);
     if (!module) return 1;
+    if (!args.resident_interface.empty()) {
+        auto path = std::filesystem::absolute(args.resident_interface);
+        if (std::filesystem::exists(args.output) && std::filesystem::equivalent(path,args.output))
+            throw std::runtime_error("stage output would overwrite the resident interface");
+        (*module)->setAttr("ftlpu.resident_interface",
+                          mlir::StringAttr::get(&context,path.generic_string()));
+    }
     if (!args.logical_input_list.empty()) {
         if (!replayTensor) throw std::runtime_error("--logical-input-list binds parameters during Plan -> Tensor");
         auto funcs=module->getOps<mlir::func::FuncOp>();
@@ -372,6 +387,12 @@ try {
         mlir::StringAttr::get(&context,
             ftlpu::compiler::target::mxm_execution_policy_name(
                 args.mxm_execution_policy)));
+    if (!args.projection_paging.empty()) {
+        if (!args.pipeline.starts_with("ftlpu-kernel-to-"))
+            throw std::runtime_error("--projection-paging requires a Kernel planning pipeline");
+        (*module)->setAttr("ftlpu.projection_paging",
+                          mlir::StringAttr::get(&context, args.projection_paging));
+    }
     using PlanIo = ftlpu::compiler::PlanPassOptions::Io;
     ftlpu::compiler::PlanPassOptions planningOptions;
     if (args.explicit_ffn_schedule) planningOptions.ffn = args.ffn_schedule;
@@ -448,6 +469,7 @@ try {
             } else throw std::runtime_error("scheduling requires a bound Tensor from Plan -> Tensor");
         }
         if (mlir::failed(pm.run(*module))) return 1;
+        if (replayTensor) (*module)->removeAttr("ftlpu.resident_interface");
         std::error_code ec; llvm::raw_fd_ostream stream(args.output.string(),ec);
         if (ec) throw std::runtime_error(ec.message());
     for(auto f:module->getOps<mlir::func::FuncOp>())

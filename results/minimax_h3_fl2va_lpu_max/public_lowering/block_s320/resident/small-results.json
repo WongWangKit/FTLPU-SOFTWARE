@@ -1,0 +1,164 @@
+{
+  "server": "gpu02",
+  "cmodel": "e0a63a78cec8928f4b67e06735719ac698756e5b",
+  "software_parent": "38f7817d01c14dfc127814ebb86618a430c08c4b",
+  "binaries": {
+    "b/runtime/resident_stage_pair_runner": "57c2616ba56b3065c072b27f126d7b6fdf316e2c34d2b1657e49ffdfa147c974",
+    "b/runtime/ftlpu_icu_program_export": "93bf138dfee8ba8b643f01ed253eaf1053dab3fe652c0453a27d12054d795dce"
+  },
+  "sources": "a7ddcf5f82e621cdcd93b7a7c3482bd529b23d2f80da671b9049e51f6e9ba4a5",
+  "target": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3",
+  "norm": {
+    "width": 1472,
+    "compiler": "504ec2fcdb803232a453a22ba95e99583d0d344b3cc80130c723d007d39b7866",
+    "model": "af92f65c799d825acf6b283312a41b8d12981a047793dd7a9a5514a76bdb08df",
+    "input_files": 22,
+    "runtime_image": "ed564f115aeb178024648f95eb7f1859d393cad29db017980bfef0ad7ca47bbf",
+    "trace": "739e17ea9484f39384a984aff40dde4747bc6d7ec1ddbab4e236d25553da5bd0",
+    "output": "9763f82ccb620f79b554badd0962953da4a7bf10215c5b3ea6425b3e21886220",
+    "elements": 471040,
+    "differing_bits": 0,
+    "icu": {
+      "mxm_runs": 0,
+      "mxm_slots": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "vxm_frames": 11,
+      "isa": {
+        "NVX2": 11
+      },
+      "nvx2_arithmetic": 12305,
+      "swiglu_blocks": 0,
+      "queues": 206,
+      "active_queues": 94,
+      "peak_raw_macro_words": {
+        "c2c": 17,
+        "mem": 5,
+        "sxm": 3
+      },
+      "native_images": {
+        "NVX2.0": {
+          "words": 213,
+          "sha256": "b2555d16444ce8fe97fddd23fde5f2bd474fed0fb602369f820d4bb36876e84f"
+        }
+      }
+    },
+    "timing": {
+      "input": 7495,
+      "host_input": 7495,
+      "ddr_load": 0,
+      "invocation": 4526,
+      "ready": 12021,
+      "store": 21582,
+      "end": 33603,
+      "pure_wait": 0,
+      "page_wait_with_arithmetic": 0,
+      "holds": 0,
+      "net": 4526,
+      "mxm_slots": 0,
+      "vxm_slots": 12305,
+      "mxm_ticks": 0,
+      "vxm_ticks": 2494,
+      "vxm_busy": 2963,
+      "simultaneous": 0,
+      "net_idle": 2032,
+      "sxm_ticks": 2102
+    },
+    "wall": {
+      "start": "2026-12-29T13:42:34Z",
+      "finish": "2026-12-29T13:44:46Z",
+      "seconds": 132
+    },
+    "total": {
+      "cycles": 12021,
+      "mxm": 0.0,
+      "vxm": 0.06397658264703436,
+      "mac": 0.0
+    },
+    "net": {
+      "cycles": 4526,
+      "mxm": 0.0,
+      "vxm": 0.16992101193106496,
+      "mac": 0.0
+    }
+  },
+  "quarter": {
+    "width": 896,
+    "compiler": "504ec2fcdb803232a453a22ba95e99583d0d344b3cc80130c723d007d39b7866",
+    "model": "c7639234fa729588829c5db8c16775722575ab85f597ae2d2d05e27b2494841d",
+    "input_files": 38,
+    "runtime_image": "4511d4e3681cf06145316432e4b324e162764cfd585b47c4b2cc29a31f0ff977",
+    "trace": "923656e8d93db1e91fbf13c927ff796c00fc5c6746390824ca45aba1eca40be9",
+    "output": "942c8d8f36d18302ab7b5d0fb9bba0c3d03b2421ec07b7fa5f1ad999fc5f7db4",
+    "elements": 286720,
+    "differing_bits": 0,
+    "icu": {
+      "mxm_runs": 0,
+      "mxm_slots": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "vxm_frames": 6,
+      "isa": {
+        "NVX2": 6
+      },
+      "nvx2_arithmetic": 1920,
+      "swiglu_blocks": 0,
+      "queues": 206,
+      "active_queues": 36,
+      "peak_raw_macro_words": {
+        "c2c": 9,
+        "mem": 3
+      },
+      "native_images": {
+        "NVX2.0": {
+          "words": 111,
+          "sha256": "da8739a93d4445a916cf0b0f59a8de179e07692fbb9805ad5fee7aefdb9fc4a6"
+        }
+      }
+    },
+    "timing": {
+      "input": 12599,
+      "host_input": 12599,
+      "ddr_load": 0,
+      "invocation": 828,
+      "ready": 13427,
+      "store": 4212,
+      "end": 17639,
+      "pure_wait": 0,
+      "page_wait_with_arithmetic": 0,
+      "holds": 0,
+      "net": 828,
+      "mxm_slots": 0,
+      "vxm_slots": 1920,
+      "mxm_ticks": 0,
+      "vxm_ticks": 492,
+      "vxm_busy": 696,
+      "simultaneous": 0,
+      "net_idle": 336,
+      "sxm_ticks": 0
+    },
+    "wall": {
+      "start": "2026-12-29T13:42:34Z",
+      "finish": "2026-12-29T13:43:48Z",
+      "seconds": 74
+    },
+    "total": {
+      "cycles": 13427,
+      "mxm": 0.0,
+      "vxm": 0.008937216057198183,
+      "mac": 0.0
+    },
+    "net": {
+      "cycles": 828,
+      "mxm": 0.0,
+      "vxm": 0.14492753623188406,
+      "mac": 0.0
+    }
+  }
+}

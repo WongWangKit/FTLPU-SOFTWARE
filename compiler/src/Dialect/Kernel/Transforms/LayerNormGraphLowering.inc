@@ -332,15 +332,21 @@ void finishFlashPass(FlashHead &head,const float *sink,I keys,bool normalize) {
   }
 }
 
-Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, float scale,
+Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor *scores, float scale,
                              std::vector<Tensor> *bf16ProbabilityWords=nullptr,
-                             const std::vector<Tensor> *keyMajorTiles=nullptr) {
-  const I word=target.memory().bytes_per_word, queries=scores.shape[0], keys=scores.shape[1];
+                             const std::vector<Tensor> *keyMajorTiles=nullptr,I panelKeys=0) {
+  if((scores==nullptr)!=panelSoftmaxColumns)
+    throw std::runtime_error("missing row scores or unexpected column policy");
+  const I word=target.memory().bytes_per_word;
+  const I queries=scores?scores->shape[0]:word, keys=scores?scores->shape[1]:panelKeys;
   const I chunk=std::min(word,target.memory().words_per_bank);
   const auto &mem=target.memory();
   const I hemisphereWords=mem.slices_per_hemisphere*mem.banks_per_slice*
                           std::min(mem.words_per_bank,mem.sram_depth_rows);
   const bool replayScores=keys*8>hemisphereWords;
+  if(panelSoftmaxColumns && (!keyMajorTiles || !bf16ProbabilityWords || queries!=word ||
+       keys<=word || chunk!=word || replayScores || I(keyMajorTiles->size())!=1+(keys-1)/word))
+    throw std::runtime_error("invalid key-major softmax panel extent");
   if(columnFlash && (!keyMajorTiles || !bf16ProbabilityWords || queries!=word ||
                      keys!=word || chunk!=word || replayScores))
     throw std::runtime_error("NVX3 FlashAttention needs a single full key-major tile");
@@ -358,10 +364,10 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
       const I keyBlocks=(keys+chunk-1)/chunk;
       if (!bf16ProbabilityWords && live<=word/keyBlocks) {
         for (I r=first;r<first+live;++r)
-          result.push_back(packedLongSoftmaxRow(name+".row"+std::to_string(r),scores,r,chunk,scale));
+          result.push_back(packedLongSoftmaxRow(name+".row"+std::to_string(r),*scores,r,chunk,scale));
         continue;
       }
-      result.push_back(streamedScoreSoftmax(tile,scores,first,live,chunk,scale,bf16ProbabilityWords));
+      result.push_back(streamedScoreSoftmax(tile,*scores,first,live,chunk,scale,bf16ProbabilityWords));
       continue;
     }
     if(columnFlash) {
@@ -396,31 +402,60 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
       result.push_back(packed);
       continue;
     }
+    auto panel=[&](Tensor t) {
+      return panelSoftmaxColumns ? markColumnRows(std::move(t)) : std::move(t);
+    };
     std::vector<Tensor> blocks, maxima, exponentials, sums, columns;
     auto readScores=[&](I k,const std::string &key) {
       auto b=keyMajorTiles ? keyMajorTiles->at(k/chunk)
-                           : transposeRectangle(key,scores,first,live,k,std::min(chunk,keys-k));
-      return scale==1.f?b:planarImmediate(key+".scale",b,"multiply",scale);
+                           : transposeRectangle(key,*scores,first,live,k,std::min(chunk,keys-k));
+      if(panelSoftmaxColumns && (b.shape!=V{std::min(chunk,keys-k),word} || b.dtype!="f32"))
+        throw std::runtime_error("invalid FP32 score panel");
+      return scale==1.f?b:panel(planarImmediate(key+".scale",b,"multiply",scale));
     };
     for (I k=0; k<keys; k+=chunk) {
       auto key=tile+".k"+std::to_string(k);
       auto b=readScores(k,key);
       blocks.push_back(b);
-      maxima.push_back(flashTimeOp(key+".max",b,"multiply","f32",nullptr,1.f,"max"));
+      maxima.push_back(panel(flashTimeOp(key+".max",b,"multiply","f32",nullptr,1.f,"max")));
     }
-    auto maximum=mhcSum(tile+".max",maxima,"max");
+    // The partials are already ordered FP32 reductions over disjoint
+    // key ranges. Feed them to the same NVX2 feedback operator in key
+    // order. The identities are -inf and +0. A partial sum consists
+    // exclusively of squares and is already canonicalized. No max,
+    // exponent, reciprocal or BF16 rounding boundary moves.
+    auto fold=[&](const std::string &tag,const std::vector<Tensor> &parts,bool high) {
+      if(!panelSoftmaxColumns || !panelFeedbackFold || parts.size()<=4 ||
+         I(parts.size())>word || !llvm::all_of(parts,[&](const Tensor &t){
+           return t.dtype=="f32" && t.shape==V{1,word};
+         }))return mhcSum(tag,parts,high?"max":"add");
+      auto rows=concat(parts);
+      return panel(high ? flashTimeOp(tag,rows,"multiply","f32",nullptr,1.f,"max")
+                        : planarAlu(tag,rows,rows,"multiply",true,1.f,"f32",true));
+    };
+    auto maximum=fold(tile+".max",maxima,true);
     for (I i=0;i*chunk<keys;++i) {
       const auto key=tile+".block"+std::to_string(i);
-      auto e=softmaxExponential(key+".half_exp",key+".exp",blocks[i],maximum);
-      sums.push_back(planarAlu(key+".sum",e,e,"multiply",true,1.f,"f32",true));
+      auto e=panelSoftmaxColumns
+          ? markColumnRows(pointwiseChain(key+".exp",blocks[i],maximum,"subtract",false,0.f,"f32",false,
+                {{"multiply",.5f},{"exp",0.f},{"multiply",0.f,ChainRhs::Current}}))
+          : softmaxExponential(key+".half_exp",key+".exp",blocks[i],maximum);
+      sums.push_back(panel(planarAlu(key+".sum",e,e,"multiply",true,1.f,"f32",true)));
       exponentials.push_back(e);
     }
-    auto total=mhcSum(tile+".sum",sums);
+    auto total=fold(tile+".sum",sums,false);
     auto inv=softmaxInverse(tile,total,keys);
     for (I i=0; i<I(exponentials.size()); ++i) {
-      columns.push_back(finishSoftmaxPage(tile+".prob"+std::to_string(i),
-                                               exponentials[i],inv,live,bf16ProbabilityWords));
+      const auto label=tile+".prob"+std::to_string(i);
+      if(!panelSoftmaxColumns) {
+        columns.push_back(finishSoftmaxPage(label,exponentials[i],inv,live,bf16ProbabilityWords));
+        continue;
+      }
+      auto p=markColumnRows(planarAlu(label,exponentials[i],inv,"multiply",false,0.f,"bf16"));
+      auto packed=paddedWordTranspose(label+".token_major",p,true);
+      bf16ProbabilityWords->push_back(packed);
     }
+    if(panelSoftmaxColumns)return {};
     result.push_back(concat(columns,1));
   }
   return concat(result);

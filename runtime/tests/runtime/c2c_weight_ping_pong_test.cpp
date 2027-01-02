@@ -385,6 +385,58 @@ void test_planar_input_batch()
         require(full && full->pages.size()==1 && full->pages.front().segments.size()==routes,
                 "last encodable endpoint should be usable");
     }
+    constexpr std::uint32_t longRun = hw::config::kDmaFifoDepthVectors + 1;
+    if (routes > 1 && routes < hardware.slices_per_hemisphere &&
+        hardware.sram_depth_rows >= std::max(5u, longRun) && hardware.hemispheres == 2) {
+        // A short, sparse queue precedes the last long transfer. No bytes
+        // or SRAM rows may move when the long endpoints now run together.
+        std::vector<PackedWeightImage> skewed;
+        for (std::uint16_t side = 0; side < 2; ++side) {
+            skewed.push_back(image(side, 0, 0, 1));
+            skewed.push_back(image(side, 0, 4, 2));
+            for (std::uint16_t i = 1; i <= routes; ++i) {
+                auto data = image(side, i, 0, 3);
+                data.data.resize(longRun * bytes, 3);
+                data.segments.front().vector_count = longRun;
+                skewed.push_back(std::move(data));
+            }
+        }
+        const auto initial = plan_planar_input_batch(skewed, 0, hardware, bytes, true);
+        const auto packed = plan_planar_input_batch(skewed, 0, hardware, bytes, true, true);
+        require(initial && packed && initial->pages.size() == 3 && packed->pages.size() == 3 &&
+                packed->bytes == initial->bytes && packed->fragments.size() == skewed.size(),
+                "input packing changed the DDR payload");
+        for (std::size_t i = 0; i < skewed.size(); ++i)
+            require(packed->fragments[i].data() == initial->fragments[i].data() &&
+                    packed->fragments[i].size() == initial->fragments[i].size(),
+                    "input packing reordered DDR");
+        require(packed->pages[0].segments.size() == 2 * routes &&
+                packed->pages[1].segments.size() == 2 && packed->pages[2].segments.size() == 2,
+                "long input queues did not share the first wave");
+        for (std::size_t w = 0; w < packed->pages.size(); ++w) {
+            std::array<std::size_t, hw::kHemispheres> nextLane{};
+            for (const auto& s : packed->pages[w].segments) {
+                const auto side = static_cast<std::size_t>(s.hemisphere);
+                const auto lane = nextLane[side]++;
+                const auto offset = w == 0 ? 2 + longRun * lane : w - 1;
+                require(s.stream == lane && s.slice == (w == 0 ? lane + 1 : 0) && !s.bank &&
+                        s.base_row == (w == 2 ? 4u : 0u) && s.vector_count == (w == 0 ? longRun : 1u) &&
+                        s.ddr4_address == bytes * (1 + side * (2 + longRun * routes) + offset),
+                        "packed input lane, queue or address changed");
+            }
+        }
+        if (longRun > 2) {
+            auto shortRuns = skewed;
+            for (auto& item : shortRuns)
+                if (item.segments.front().vector_count > 1) item.segments.front().vector_count = 2;
+            const auto shortBatch = plan_planar_input_batch(shortRuns, 0, hardware, bytes, true, true);
+            require(shortBatch && !shortBatch->pages.front().segments.front().slice,
+                    "an equal number of credit rounds reordered short transfers");
+        }
+        skewed.push_back(image(0, 0, 4, 0));
+        require(!plan_planar_input_batch(skewed, 0, hardware, bytes, true, true),
+                "balanced waves accepted a conflicting target");
+    }
     // Out of row order, two hemispheres and a hole that must not be written.
     std::vector inputs{image(0, 0, 11, 1), image(1, 0, 10, 2),
                        image(0, 0, 10, 3), image(0, 0, 14, 4), image(0, 1, 11, 5)};
@@ -536,7 +588,7 @@ void test_native_overlap_prefix()
     require(!native_page_overlap_supported(program), "mixed program borrowed an unproved NVX3 tail");
     std::uint64_t vxmLast = 0;
     visit_native_issue_windows(program, [&](const char* name, auto, auto, auto last) {
-        if (std::string(name) == "NVX3") vxmLast = last;
+        if (std::string(name) == "NVX3-local") vxmLast = last;
     });
     require(vxmLast == 340, "NVX3 per-token repeat interval lost");
     const CommonOverlapCalendar mixed(program);
