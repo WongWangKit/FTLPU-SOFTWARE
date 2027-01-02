@@ -350,9 +350,18 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     // A unary full-word FP32 column samples only E, never its mirror.
     const bool eastScore=!binary && !lhs.west && !lhs.access && count==word &&
                          x.getElementType().isF32() && ops.size()==1 && first.getUseImmediate();
+    // A score panel may be owned by either native MXM hemisphere.
+    // Every byte travels on that side's local MEM-to-column route.
+    const bool singleScore=first->getParentOfType<mlir::func::FuncOp>()
+        ->hasAttrOfType<mlir::UnitAttr>("ftlpu.single_score_input");
+    if(singleScore && (ops.size()!=1 || binary || lhs.both || lhs.access || lhs.broadcastRowRepeat ||
+       count>word || first.getReduce() || !first.getUseImmediate() || first.getKind()!="multiply" ||
+       first.getLhs()!=first.getRhs() || !x.getElementType().isF32() || x!=z))
+        return first.emitError("invalid NVX2 single-owner score input");
+    const bool westScore=singleScore && lhs.west;
     const bool oneSide=first->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_affine") &&
         !first->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.channel_affine");
-    if((!lhs.both && !eastScore && !oneSide) || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
+    if((!lhs.both && !eastScore && !singleScore && !oneSide) || !out.both || lhs.tokenPartition || out.tokenPartition || out.access ||
        (binary && ((!rhs.both && !oneSide) || rhs.tokenPartition || !(y.getElementType().isF32() || y.getElementType().isBF16()) ||
            y.getDimSize(1)!=word || (y.getDimSize(0)!=1 && y.getDimSize(0)!=count))) ||
        !(x.getElementType().isF32() || x.getElementType().isBF16()) || x.getDimSize(1)!=word || count<1 ||
@@ -498,7 +507,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         // on the mirrored readers between those routes. The third addend
         // uses the east copy on pair 6, avoiding the FIFO input on 16.
         if(ordered && port==2)return 6;
-        if(mirrorNormInput && port==1)return 8;
+        if((westScore && port==0) || (mirrorNormInput && port==1))return 8;
         if(oneSide && port<2 && port<ports.size() && !ports[port].both && ports[port].west)
             return port==0 ? 12 : 10;
         return port<2 ? 2*port : 8+2*(port-2);

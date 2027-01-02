@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from h3_receive_routes import operand_rows
+
 
 # A CLI audit consumes one immutable export. Imported test helpers must
 # still be able to change an input or inject a corrupt table between calls.
@@ -123,7 +125,7 @@ def runs(mask):
     return changes.reshape(-1, 2).tolist()
 
 
-def verify_products(icu, columns, by_name):
+def verify_products(icu, columns, by_name, *, read=None):
     # Raw-macro addresses, buffer identity and preceding mirrored writes,
     # independent of the Plan's description of the same half-swap.
     from collections import defaultdict
@@ -135,7 +137,7 @@ def verify_products(icu, columns, by_name):
     for path in icu.glob("mem_*.icu.csv"):
         side, sl, bank = re.fullmatch(r"mem_([EW])_slice(\d+)_bank(\d+)\.icu\.csv", path.name).groups()
         sl = int(sl)
-        for row in rows(path):
+        for row in (read or rows)(path):
             detail = row["details"]
             port = re.search(r"stream=([EW]\d+)", detail)
             if not port or row["phase"] != "execution":
@@ -790,18 +792,19 @@ def read_plan(path, icu, full=False, *, strict_columns=False):
     programs = list(rows(icu / "vxm_program.csv"))
     if len(programs) != tasks["vxm_commands"] or not all(p["isa"] == "NVX2" for p in programs):
         raise ValueError("expected one all-NVX2 task")
-    columns = list(rows(icu / "vxm_columns.csv"))
+    logical = operand_rows(icu, graph, rows)
+    columns = list(logical(icu / "vxm_columns.csv"))
     fused_qk = not full and "ftlpu.plan.vxm_qk_products" in text_file(path/"plan.mlir")
     strict = None
     if strict_columns or any(int(c["op_code"]) >= 9 for c in columns):
         import h3_strict_columns
         if (path / tasks["image"]).read_bytes().count((icu / "nvx2_0.imem.bin").read_bytes()) != 1:
             raise ValueError("strict NVX2 image does not uniquely match the task")
-        strict = h3_strict_columns.audit(icu, rows, programs, columns, by_name, shared)
+        strict = h3_strict_columns.audit(icu, logical, programs, columns, by_name, shared)
     if dual and not strict:
         raise ValueError("double-head frames require strict NVX2")
     if fused_qk:
-        reuses = verify_products(icu, columns, by_name)
+        reuses = verify_products(icu, columns, by_name, read=logical)
         verify_fifo_routes(icu)
         verify_projection_returns(icu)
     frame = [[] for _ in programs]
@@ -1342,9 +1345,10 @@ def check_full_attention(data, path, icu):
         raise ValueError("expected two coupled reductions and four logical softmax phases per head")
     rotary = {n["nominal_start"]: n["name"] for n in graph["nodes"]
               if "nominal_start" in n and n["name"].startswith(("q_", "k_"))}
-    columns = list(rows(icu/"vxm_columns.csv"))
+    logical = operand_rows(icu, graph, rows)
+    columns = list(logical(icu/"vxm_columns.csv"))
     stats["split_head_reuses"] = verify_products(
-        icu, (c for c in columns if int(c["accept_cycle"]) in rotary), rotary)
+        icu, (c for c in columns if int(c["accept_cycle"]) in rotary), rotary, read=logical)
     if stats["split_head_reuses"] != 22:
         raise ValueError("missing normalization input reuse")
 
@@ -2144,7 +2148,7 @@ def output_trains(data, path, icu, graph):
     return trains
 
 
-def head_operands(icu):
+def head_operands(icu, *, read=None):
     from collections import Counter, defaultdict
     issued = Counter()
     writes = defaultdict(list)
@@ -2152,7 +2156,7 @@ def head_operands(icu):
     inputs = defaultdict(list)
     for f in icu.glob("mem_*.icu.csv"):
         side, sl, bank = re.fullmatch(r"mem_([EW])_slice(\d+)_bank(\d+)\.icu\.csv", f.name).groups()
-        for r in rows(f):
+        for r in (read or rows)(f):
             if r["phase"] != "execution":
                 continue
             detail = dict(re.findall(r"(\w+)=([^\s]+)", r["details"]))
@@ -2701,7 +2705,7 @@ def check_cross_stage(data, path, icu):
     trace = text_file(path/"decoder_layer.schedule.mlir")
     spans = {name: (int(a), int(b)) for b, name, a in re.findall(
         r'end = (\d+) : i64, name = "([^"]+)", start = (\d+) : i64', trace)}
-    writes, operands, inputs, issued = head_operands(icu)
+    writes, operands, inputs, issued = head_operands(icu, read=operand_rows(icu, graph, rows))
     stats["rotary_captures"] = verify_rotary_captures(path, icu, graph, spans, homes, writes, issued)
     if not overlap["qkv_qk"] or not overlap["output_softmax"]:
         raise ValueError("missing cross-stage Compute overlap")

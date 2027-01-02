@@ -3,6 +3,12 @@
     if(std::getenv("FTLPU_GRAPH_PROGRESS"))llvm::errs()<<"graph: building input bindings\n";
     fs::create_directories(directory);
     reserveRecurrentStates();
+    // External K words are bound before planMemory. Seed sibling port
+    // preferences now so those immutable inputs can be read together.
+    if(planner.panelQueryPipeline) {
+      indexWideWavePorts();
+      indexPanelPorts();
+    }
     // The reserved state lifetime is already part of the whole-graph plan.
     // Upload a nonzero initial image directly there, without an archive copy.
     for (I ni=0;ni<I(planner.nodes.size());++ni) {
@@ -143,6 +149,9 @@
             for(auto q:used)if(q && !llvm::is_contained(busy,q))busy.push_back(q);
           }
           const auto users=consumersByValue.find(ingressKey);
+          // A single-side ingress cannot alias a view backed by the opposite fabric.
+          const bool singleOwnerInput=planner.panelQueryPipeline && node.mirroredJoin && geometry &&
+              text(geometry,"hemisphere")!="both";
           const auto residentPolicy=planner.policies.getAs<mlir::BoolAttr>("ftlpu.vxm_output_each");
           const bool inwardTap=residentPolicy && residentPolicy.getValue() &&
               !weightPingPong && !node.mirroredJoin && !node.partitionQueryIngress &&
@@ -152,8 +161,10 @@
               });
           const auto home=input(value,prototype,node.name,false,
               busy.empty() && !node.mirroredJoin && node.headIngressArgument<0 ? 0:ni,
-              busy,false,node.mirroredJoin,node.headIngressArgument>=0 || node.partitionQueryIngress,
-              false,{},inwardTap);
+              busy,false,node.mirroredJoin && !singleOwnerInput,singleOwnerInput || node.headIngressArgument>=0 || node.partitionQueryIngress,
+              false,{},inwardTap,
+              planner.panelQueryPipeline && node.mirroredJoin ?
+                  std::optional<Key>{ingressKey} : std::nullopt);
           if (saved!=ingressGeometry.end() &&
               (I(slices(home.p).size())!=field(geometry,"word_groups")*value.bytes() ||
                field(home.p,"instruction_count")!=field(geometry,"rows_per_group")))

@@ -4,7 +4,20 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/PassManager.h"
 
+#include <stdexcept>
+#include <string>
+
 namespace ftlpu::compiler {
+
+// Both drivers accept the same requested search scope. Only C++ planning
+// may select and serialize a supported policy for the bound graph.
+inline std::string parseProjectionPaging(std::string value) {
+    if (value != "capacity" && value != "bandwidth" &&
+        value != "bandwidth-uniform" && value != "bandwidth-local")
+        throw std::runtime_error(
+            "--projection-paging expects capacity, bandwidth-uniform, bandwidth-local or bandwidth");
+    return value;
+}
 
 // Both CLI drivers, including replay, must verify the final physical schedule.
 // No IR attribute or user-supplied filename can certify a schedule.

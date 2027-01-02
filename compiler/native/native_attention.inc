@@ -84,7 +84,7 @@ struct AttentionFrame {
 
     struct Read { P p; U bytes=2; int stride=1; bool transposed=false; };
     void run(H side, Read lhs, P dst, U n, std::initializer_list<VectorStage> stages,
-             Read rhs={{},0,1,false}, bool reduce=false, bool narrow=false) {
+             Read rhs={P{},0,1,false}, bool reduce=false, bool narrow=false) {
         using Source=VectorOperandKind;
         using F=rtl::Format;
         const U length=U(stages.size());

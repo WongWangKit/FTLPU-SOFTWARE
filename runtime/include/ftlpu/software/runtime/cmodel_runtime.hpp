@@ -175,6 +175,8 @@ private:
         // RX and the MEM descriptors still require the checked SR lease.
         std::uint32_t dma_cycle{0};
         bool rx_launched{false};
+        // Linked, immutable weight reads only. No permission to issue RX.
+        bool staged_read{false};
     };
     std::vector<CommonTransportPage> common_transports_{};
     bool step_physical(TspSliceSystem::LogSinks sinks);

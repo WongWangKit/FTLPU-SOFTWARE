@@ -692,6 +692,11 @@ struct PhysicalGraph {
   }
   bool mxmBufferOverlap = false;
   bool columnInputOverlap = false, columnPipeline = false, columnQK = false;
+  bool panelSoftmaxColumns = false, foldPanelReductions = false;
+  bool panelFifoOverlap = false, paddedPanelKeyWords = false;
+  bool panelDirectFifo = false, panelQueryPipeline = false;
+  bool panelBankedColumns = false, panelFifoQueues = false, panelHoldInputs = false;
+  bool panelOperandRows = false, panelPairedFifo = false;
   bool pipelinedColumns = false, splitMxmResults = false, independentHalfScales = false;
   // A direct gated projection can stream a taller activation through the
   // same K x N weight tile. Old graphs carry no separate M extent.
@@ -2094,10 +2099,6 @@ struct PhysicalContext {
     bool direct;
   };
   std::map<I, WideProductLane> wideProductLanes;
-  I wideWaveStart = 0;
-  using WidePort = std::pair<I, I>; // physical hemisphere and MEM slice
-  using WideAccess = std::tuple<WidePort, I, I>;
-  std::vector<WideAccess> wideWaveAccess;
 
   struct OutputHome {
     mlir::DictionaryAttr placement;

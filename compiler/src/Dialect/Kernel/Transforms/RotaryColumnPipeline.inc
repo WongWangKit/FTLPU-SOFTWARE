@@ -150,7 +150,7 @@ static void orderRotaryColumns(Planner &p,std::vector<Tensor> &results) {
         // Expose unused WS engines after complete V bands become ready.
         // Keep the final chains together for a single resident wave.
         const I word=p.target.memory().bytes_per_word;
-        const bool narrow=bands>=4 && llvm::all_of(groups,[&](const auto &family) {
+        const bool narrow=bands>=4 && llvm::all_of(groups,[&](const std::vector<Key> &family) {
           auto &n=nodes[family.back().second];
           auto task=*n.function.template getOps<fc::tensor::ProjectionTaskOp>().begin();
           auto live=task.getConfig().template getAs<mlir::IntegerAttr>("graph_live_output_columns");

@@ -44,6 +44,7 @@ struct Args {
     std::filesystem::path logical_input_list;
     bool require_resolved_handoffs=false;
     std::string sxm_architecture;
+    std::string projection_paging;
     std::string pipeline{"ftlpu-verify-kernel"};
     bool explicit_ffn_schedule{false};
     ftlpu::compiler::FfnScheduleStrategy ffn_schedule{
@@ -144,6 +145,8 @@ Args parse_args(int argc, char** argv)
                 throw std::runtime_error(
                     "unknown projection-RoPE overlap setting: " + value);
         }
+        else if (arg == "--projection-paging")
+            args.projection_paging = ftlpu::compiler::parseProjectionPaging(next());
         else if (arg == "--mxm-execution") {
             const std::string policy = next();
             auto parsed =
@@ -202,6 +205,7 @@ Args parse_args(int argc, char** argv)
                                  "[--attention-schedule tail|fused] "
                                  "[--projection-rope-overlap on|off] "
                                  "[--sxm-architecture fifo] "
+                                 "[--projection-paging capacity|bandwidth-uniform|bandwidth-local|bandwidth] "
                                  "[--mxm-execution auto|ws|is] "
                                  "[--icu-compression raw-macro] "
 
@@ -383,6 +387,12 @@ try {
         mlir::StringAttr::get(&context,
             ftlpu::compiler::target::mxm_execution_policy_name(
                 args.mxm_execution_policy)));
+    if (!args.projection_paging.empty()) {
+        if (!args.pipeline.starts_with("ftlpu-kernel-to-"))
+            throw std::runtime_error("--projection-paging requires a Kernel planning pipeline");
+        (*module)->setAttr("ftlpu.projection_paging",
+                          mlir::StringAttr::get(&context, args.projection_paging));
+    }
     using PlanIo = ftlpu::compiler::PlanPassOptions::Io;
     ftlpu::compiler::PlanPassOptions planningOptions;
     if (args.explicit_ffn_schedule) planningOptions.ffn = args.ffn_schedule;

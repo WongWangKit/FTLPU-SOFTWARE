@@ -892,12 +892,58 @@ mlir::DictionaryAttr symbolicIngress(Key key) const {
       auto owners=result.refs.producers();
       if (owners.size()>1 && llvm::is_contained(owners,key)) { retained=true; break; }
     }
-  const auto shape=fp32Table ? fc::plan::PlanarIngress{"fp32_quad_planar",
+  auto shape=fp32Table ? fc::plan::PlanarIngress{"fp32_quad_planar",
       node.mirroredJoin?"both":node.headIngressArgument>=0 && !node.headIngressWest?"east":"west",
       1,value.shape[0]*((value.shape[1]+word-1)/word)} :
       fc::plan::planBf16Ingress(value.shape[0],((value.shape[1]+word-1)/word)*word,word,s.target.memory().sram_depth_rows,
       node.mirroredJoin,planner.eastPanelIngress.count(key.first) ||
       (node.headIngressArgument>=0 && !node.headIngressWest),node.partitionQueryIngress,retained);
+  // Resolve a single physical owner before assigning addresses. The
+  // external source of a direct FIFO needs one local copy even when the
+  // *transposed result* has readers on both sides. K can also share its
+  // word among all queries whose MXM activation port is on that side.
+  // Do not feed the layout query back through fifoReadSide here.
+  if(planner.panelQueryPipeline && planner.paddedPanelKeyWords &&
+     node.mirroredJoin && node.headIngressArgument<0 && !node.partitionQueryIngress &&
+     !projectedColumnProducts() && !retained && !publicTileSources.count(key) &&
+     fc::target::NativeProjectionTiming::fits(s.target) &&
+     value.dtype=="bf16" && value.shape[1]>0 && value.shape[1]<=word && shape.wordGroups==1 && shape.rowsPerGroup==value.shape[0]) {
+    const auto users=tileReaders.find(key);
+    const bool fifoSource=value.shape[1]<word && value.sourceContiguous &&
+        node.outputs.size()==1 && node.outputs.front().shape==value.shape;
+    const bool keySource=value.shape[1]==word && !value.sourceContiguous &&
+        !value.sourceView.empty();
+    std::string owner;
+    if(users!=tileReaders.end() && !users->second.empty() &&
+       llvm::all_of(users->second,[&](Key port) {
+         const auto &n=planner.nodes.at(port.first);
+         if(fifoSource) {
+           if(port.second!=0 || !n.gatheredFifo || n.inputs.empty() ||
+              n.inputs.front().shape!=value.shape || n.inputs.front().refs.empty())return false;
+           const auto &refs=n.inputs.front().refs;
+           auto r=refs.front();
+           if(r.node!=key.first || r.output || r.index || !refs.isWholeProducer(r,value.size()))
+             return false;
+           // Alternate independent complete words across local FIFO
+           // engines. Tail rows and explicit padding sources keep their
+           // original capture side. For a local consumer, the far-side
+           // word reaches the original output through the passive SR.
+           const I stride=word*value.shape[1];
+           const bool second=n.inputs.size()==1 &&
+               value.shape[0]==word && value.sourceOffset%stride==0 &&
+               (value.sourceOffset/stride)%2==1;
+           owner=second?"west":"east";
+           return true;
+         }
+         if(!keySource || port.second || !n.planarBf16Product || n.inputs.size()!=2 ||
+            n.outputs.front().dtype!="f32" || n.inputs.front().refs.producers().size()!=1 ||
+            graphNativeReadPort(n,0)!="read_mxm_fifo_words" ||
+            graphNativeReadPort(n,1)!="read_mxm_fifo_words")return false;
+         const auto side=fixedDrainLayout({port.first,0}).second;
+         if(owner.empty())owner=side;
+         return owner==side && (side=="east" || side=="west");
+       })) shape.hemisphere=owner=="west"?"west":"east";
+  }
   mlir::Builder b(&s.context);
   return b.getDictionaryAttr({b.getNamedAttr("layout",b.getStringAttr(shape.layout)),
       b.getNamedAttr("hemisphere",b.getStringAttr(shape.hemisphere)),
@@ -1151,8 +1197,21 @@ llvm::StringRef graphNativeReadPort(const Node &node, I input) const {
     const I width=s.target.memory().bytes_per_word;
     if (v.shape.size()==2 && v.shape[1]==width && v.dtype=="bf16" && !v.refs.empty() &&
         llvm::all_of(v.refs.producers(),[&](Key src) {
-          return src.first>=0 && planner.nodes.at(src.first).gatheredFifo &&
-                 planner.nodes.at(src.first).outputs.at(src.second).shape[1]==width;
+          if (src.first<0) return false;
+          const auto &writer=planner.nodes.at(src.first);
+          if (writer.gatheredFifo) return writer.outputs.at(src.second).shape[1]==width;
+          // Reuse the existing complete-word MXM read contract, including
+          // its physical placement and per-lane checks, only for whole
+          // externally padded K panels in K * Q^T.
+          if (!planner.paddedPanelKeyWords || input || node.inputs.size()!=2 ||
+              node.outputs.size()!=1 || node.outputs[0].dtype!="f32" || src.second ||
+              writer.module || !writer.mirroredJoin || writer.partitionQueryIngress ||
+              writer.inputs.size()!=1 || writer.outputs.size()!=1 ||
+              writer.outputs[0].shape!=v.shape || !v.refs.isWholeProducer({src.first,0,0},v.size()))
+            return false;
+          const auto &image=writer.inputs.front();
+          return planner.isArgument(image) && image.dtype=="bf16" && image.shape==v.shape &&
+                 !image.sourceContiguous && !image.sourceView.empty();
         }) && fc::plan::selectsCompleteProducerWords(v.refs,width))
       return "read_mxm_fifo_words";
     return "gather_mxm_operand_words";
@@ -1493,13 +1552,29 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
       (wordPair || shape[1]<=s.target.memory().bytes_per_word) && r.index==0 &&
       value.refs.isWholeProducer(r,value.size()))
     return "read_serial_identity";
-  // Unary NVX2 consumes the first operand exclusively on the east.
-  // Reuse the entire native FP32 score matrix with its true hemisphere.
-  if(allowFifoIdentity && planner.columnFlash && planner.columnQK && i==0 &&
-     node.inputs.size()==1 && node.function->hasAttr("ftlpu.column_rows") &&
+  // A standalone multi-panel score may land on either side of the
+  // native MXM wave. Only take the identity when the producer and the
+  // physical input port agree. A saved gather keeps its original copy.
+  const auto panelScore=[&]() {
+    if(!planner.panelSoftmaxColumns || !source.planarBf16Product || r.output ||
+       source.outputs.size()!=1 || source.outputs[0].dtype!="f32" ||
+       node.outputs.size()!=1 || node.outputs[0].dtype!="f32" ||
+       node.outputs[0].shape!=value.shape || node.inputSlots[i].size()!=2 ||
+       node.inputSlots[i][0].op!=node.inputSlots[i][1].op)return false;
+    auto alu=llvm::cast<fc::kernel::VectorAluOp>(node.inputSlots[i].front().op);
+    const auto owner=fixedDrainLayout({r.node,r.output}).second;
+    const I word=s.target.memory().bytes_per_word;
+    return (owner=="east" || owner=="west") && shape[1]==word &&
+           shape[0]>0 && shape[0]<=word && s.target.streams().streams_per_direction==32 &&
+           alu.getUseImmediate() && alu.getKind()=="multiply" && !alu.getReduce() &&
+           alu.getLhs()==alu.getRhs();
+  };
+  if(allowFifoIdentity && i==0 && node.inputs.size()==1 &&
+     node.function->hasAttr("ftlpu.column_rows") &&
      source.planarBf16Product && wanted=="fp32_quad_planar" && value.dtype=="f32" &&
-     shape==value.shape && shape[0]==s.target.memory().bytes_per_word &&
-     shape[1]==shape[0] && r.index==0 && value.refs.isWholeProducer(r,value.size()))
+     shape==value.shape && r.index==0 && value.refs.isWholeProducer(r,value.size()) &&
+     ((planner.columnFlash && planner.columnQK && shape[0]==s.target.memory().bytes_per_word &&
+       shape[1]==shape[0]) || panelScore()))
     return "read_serial_identity";
   const bool compatible=source.module ? fixedNativeDrain({r.node,r.output}) &&
       fixedDrainLayout({r.node,r.output})==std::make_pair(wanted,std::string("both")) :
@@ -1575,16 +1650,22 @@ llvm::StringRef specializedTilePort(I n,I i,bool allowProjectionDirect=true,
     // The consumer keeps its normal reduction seed and issue sequence.
     const I width=s.target.memory().bytes_per_word;
     const auto ref=v.refs.front();
-    // Enable this handoff only under the resident head policy.
-    // Other full-word reductions can have the same physical shape
-    // after padding and retain their existing assembly contract.
-    if (planner.residentHeadRotary && allowReductionDirect && i==0 &&
+    // For a panel the lanes hold independent queries. A short last
+    // key panel still has full lanes, but only its exact live rows may
+    // be reduced. Never infer this view from a padded shape alone.
+    const bool panel=planner.panelSoftmaxColumns && v.shape[1]==width &&
+        v.shape[0]>0 && v.shape[0]<=width && ref.node>=0 && ref.node==n-1 &&
+        ref.output==0 && node.function->hasAttr("ftlpu.column_rows") &&
+        planner.nodes.at(ref.node).function &&
+        planner.nodes.at(ref.node).function->hasAttr("ftlpu.column_rows");
+    const bool square=planner.residentHeadRotary && v.shape==V{width,width};
+    if ((square || panel) && allowReductionDirect && i==0 &&
         node.inputs.size()==1 && node.outputs.size()==1 &&
         node.parallel<0 && node.projectionSolvePeer<0 && node.pointwiseGroup<0 &&
         node.inputSlots[i].size()==2 && node.inputSlots[i][0].op==node.inputSlots[i][1].op &&
         node.outputSlots.size()==1 && node.outputSlots[0].op==node.inputSlots[i][0].op &&
         node.outputs.front().dtype=="f32" && node.outputs.front().shape==V{1,width} &&
-        text(node.in[i],"hemisphere")=="both" && v.shape==V{width,width} &&
+        text(node.in[i],"hemisphere")=="both" &&
         ref.node>=0 && ref.node<n && ref.index==0) {
       const Key key{ref.node,ref.output};
       const auto &src=planner.nodes.at(ref.node);

@@ -23,18 +23,25 @@ def main():
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-5)
     parser.add_argument("--backend-tool", type=Path)
-    parser.add_argument("--backend-pipeline", default="ftlpu-verify-kernel")
+    parser.add_argument("--backend-pipeline", default="ftlpu-verify-kernel",
+                        help="Use ftlpu-row-program with ftlpu_opt and its sibling ftlpu-compile.")
     target = parser.add_argument_group("explicit backend settings")
     target.add_argument("--target-config", type=Path)
     target.add_argument("--sxm-architecture")
     target.add_argument("--icu-compression")
     target.add_argument("--mxm-execution")
+    target.add_argument("--row-tile-trials", type=int)
+    target.add_argument("--row-storage-bytes", type=int)
+    target.add_argument("--row-bandwidth-mbps", type=int)
+    target.add_argument("--row-ingress-mbps", type=int)
+    target.add_argument("--row-egress-mbps", type=int)
     parser.add_argument("--attention-precision", choices=["bf16_qkp"])
     mode.add_argument("--input-pt2", type=Path, help="trusted torch.export archive")
     parser.add_argument("--capture-only", action="store_true", help="save an HF capture without Kernel import")
     args = parser.parse_args()
     settings = {k: v for k, v in vars(args).items() if v is not None
-                and k in ("target_config", "sxm_architecture", "icu_compression", "mxm_execution")}
+                and k in ("target_config", "sxm_architecture", "icu_compression", "mxm_execution",
+                          "row_tile_trials", "row_storage_bytes", "row_bandwidth_mbps", "row_ingress_mbps", "row_egress_mbps")}
     if args.validate_bundle is not None:
         if settings:
             parser.error("bundle validation cannot apply backend settings")

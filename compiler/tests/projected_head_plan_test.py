@@ -8,10 +8,9 @@ import subprocess
 import tempfile
 
 
-def check(args, root):
+def write_kernel(root, m=8, k=5376, heads=11, width=128):
     # Two K pages, more than one N band, a short final column block, and
     # heads spanning two 320-lane words. Values only exercise packaging.
-    m, k, heads, width = 8, 5376, 11, 128
     n = heads * width
     files = [root / name for name in ('positions.f32', 'x.bf16', 'rhs.i8', 'gain.f32')]
     files[0].write_bytes(bytes(12 * m))
@@ -43,6 +42,11 @@ def check(args, root):
 }}
 """
     (root / 'kernel.mlir').write_text(body, encoding='utf8')
+    return groups, blocks
+
+
+def check(args, root):
+    groups, blocks = write_kernel(root)
     base = [args.compile.resolve(), '--input-stage', 'kernel', '--input', 'kernel.mlir',
             '--target-config', args.target_config.resolve(), '--sxm-architecture', 'fifo',
             '--mxm-execution', 'ws', '--icu-compression', 'raw-macro', '--require-resolved-handoffs']

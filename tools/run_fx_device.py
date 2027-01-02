@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "compiler/tools"))
 from ftlpu_frontend import export_model
 import model_evidence as proof
+from package_execution import task_counters
 import run_model_tests as runner
 
 
@@ -61,22 +62,26 @@ def _run_tasks(run, out, tools, env, package, listing, target_name):
     return _check_tasks(log, out, out, tools, env, target_name)
 
 
+def task_programs(log, out, tools, env, target_name, *, task_count=None, session=None,
+                  single_result=False):
+    """Validate observed handoffs, then export each actual device program."""
+    completed = task_counters(log, task_count=task_count, session=session, single_result=single_result)
+    images = []
+    for i in range(len(completed)):
+        stage = out/f"task{i}"
+        executed = proof.checked_file(stage/"actual.runtime.ftlpu")
+        export_programs(_command(tools, env, stage), stage, executed, 0, target_name)
+        images.append((executed, stage/"runtime_icu_programs/index.csv"))
+    return images
+
+
 def _check_tasks(log, src, out, tools, env, target_name):
     tasks = json.loads((src/"tasks.json").read_bytes())
     proof.require(tasks, "missing device tasks")
-    completed = [line.split() for line in log.splitlines() if line.startswith("completed task ")]
-    proof.require(len(completed) == len(tasks), "incomplete package execution")
+    evidence = task_programs(log, out, tools, env, target_name, task_count=len(tasks))
     images = []
-    for i, (task, row) in enumerate(zip(tasks, completed)):
-        proof.require(row[2] == str(i) and {"host_operations=0", "device_copies=0"} <= set(row),
-                      f"invalid task execution {i}")
-        if i+1 < len(tasks):
-            proof.require("host_downloads=0" in row, "host transfer before final task")
-        stage = out/f"task{i}"
-        executed = proof.checked_file(stage/"actual.runtime.ftlpu")
-        # Each task is a separate launch with its own ingress and linked ICU program.
-        export_programs(_command(tools, env, stage), stage, executed, 0, target_name)
-        images.extend((src/task["image"], executed, stage/"runtime_icu_programs/index.csv"))
+    for task, programs in zip(tasks, evidence, strict=True):
+        images.extend((src/task["image"], *programs))
     return log, len(tasks), [src/"tasks.json", *images]
 
 

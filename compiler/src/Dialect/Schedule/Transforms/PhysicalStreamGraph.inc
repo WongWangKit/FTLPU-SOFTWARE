@@ -25,6 +25,12 @@ void restoreImages(PF &f, std::map<I, Static> &returned) {
     image.fieldIO(true, "argument", t.constant);
     image.fieldIO(true, "offset", t.sourceOffset);
     image.fieldIO(true, "contiguous", t.sourceContiguous);
+    if(image.fields.get("column_view")) {
+      auto view=image.get<mlir::StringAttr>("column_view").getValue();
+      PF::require(!t.sourceContiguous && view.size()<=128 && view.starts_with("/columns@"),
+                  "invalid physical column view");
+      t.sourceView=view.str();
+    }
     auto home = image.get<mlir::DictionaryAttr>("placement");
     auto name = image.get<mlir::StringAttr>("name").getValue().str();
     I i = inputs.size();

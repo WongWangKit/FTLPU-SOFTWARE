@@ -66,6 +66,18 @@ struct PhysicalPlan {
     Packing packing;
 
     int64_t row_tiles() const { return 1 + (layout.shape.m - 1) / row_capacity; }
+    // For a column-striped full-K projection one item contributes a
+    // complete word on each side. Each byte plane must fit independently
+    // in a local bank. Preserve the K traversal and the live row count.
+    int64_t planar_page_columns(int64_t bank_rows) const {
+        if (packing!=Packing::Striped || split_k || bank_rows<=0 ||
+            columns_per_item<=0 || columns_per_page<=0 || row_capacity<=0)
+            throw std::invalid_argument("expected a full-K striped projection");
+        const auto rows=std::min(layout.shape.m,row_capacity);
+        if (rows<=0 || bank_rows<rows)
+            throw std::invalid_argument("one projection output word exceeds a bank");
+        return std::min(columns_per_page/columns_per_item,bank_rows/rows)*columns_per_item;
+    }
     // Flat page offsets only exist for the contiguous resident ABI.
     // A striped graph visits bands of N first, then K slices of the band.
     int64_t page_count() const {

@@ -192,7 +192,20 @@ public:
                     }
                 }
 #endif
-                if (!timed_leases_ || !separate_weight_routes(hw::config::kStreamTopology))
+                const bool split = separate_weight_routes(hw::config::kStreamTopology);
+#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
+                // A weight ID names a forward port. On an ordinary mixed
+                // timeline, keep the established westbound routes first.
+                // Only consider extra IDs when no column, activation or
+                // result ever reserved the reverse direction. HOLD, NVX1
+                // and the existing timed fallback retain their own rules.
+                if (split && canTimeColumns && !timed_leases_ && !frozen_ &&
+                    program.transport_overlap_protocol)
+                    for (auto id : weights)
+                        if (!mixed_native_streams_.contains(id))
+                            forward_only_.insert(static_cast<std::uint16_t>(id));
+#endif
+                if (!timed_leases_ || !split)
                     mixed_native_streams_.insert(weights.begin(), weights.end());
             }
         }
@@ -292,6 +305,11 @@ public:
         }
         all_issues_.normalize();
         for (auto& v:stream_issues_) v.normalize();
+        // A single reverse MEM, gather-map or SXM issue anywhere in the
+        // image excludes the ID. No inference from a gap between issues.
+        std::erase_if(forward_only_, [&](auto id) {
+            return !stream_issues_[id].runs.empty() || !stream_spans_[id].empty();
+        });
         for (auto& [q,v]:mem_issues_) v.normalize();
         for (auto& [q,v]:long_mem_issues_) v.normalize();
     }
@@ -384,6 +402,20 @@ public:
             for (std::size_t s=streams_;s-->0 && selected.streams.size()<routes;)
                 if (available[s]<=e && result_streams_.contains(s)==result)
                     selected.streams.push_back(static_cast<std::uint16_t>(s));
+        if (!forward_only_.empty() && e < stop && !selected.streams.empty() &&
+            selected.streams.size() < encodableC2cRoutes(lanes_)) {
+            // Fill a complete receive wave at the SAME launch. Partial
+            // improvements can leave an entire second wave on a lane.
+            std::array<std::set<std::size_t>, hw::kHemispheres> destinations;
+            for (auto q : queues)
+                destinations.at(q / InstructionControlUnit::kMemQueuesPerHemisphere).insert(q);
+            std::size_t width = 0;
+            for (const auto& side : destinations) width = std::max(width, side.size());
+            if (width <= encodableC2cRoutes(lanes_) && width > selected.streams.size() &&
+                width - selected.streams.size() <= forward_only_.size())
+                for (auto id = forward_only_.rbegin(); selected.streams.size() < width; ++id)
+                    selected.streams.push_back(*id);
+        }
         return selected;
     }
     void validate(std::uint32_t launch,std::uint32_t stop,
@@ -400,8 +432,18 @@ public:
         for (const auto q:queues)
             if (port_release(q,stop)>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation MEM port");
+        // The loader reconstructs the same choice from the physical
+        // destinations. A partial, duplicated or substituted wave cannot
+        // claim an extra reverse route. Existing narrower images remain valid.
+        if (launch < stop && !forward_only_.empty() &&
+            std::ranges::any_of(streams, [&](auto s) { return forward_only_.contains(s); })) {
+            const auto proof = select(stop, launch, queues);
+            if (proof.launch != launch || !std::ranges::is_permutation(proof.streams, streams))
+                throw std::invalid_argument("unproven complementary C2C routes");
+        }
         for (const auto s:streams)
-            if (s>=streams_ || ((frozen_ || launch < stop) && mixed_native_streams_.contains(s)) ||
+            if (s>=streams_ || ((frozen_ || launch < stop) && mixed_native_streams_.contains(s) &&
+                                !forward_only_.contains(s)) ||
                     std::max(release(stream_issues_[s],stop,guard_),
                     crossing_release(stream_spans_[s],stop,guard_))>launch)
                 throw std::invalid_argument("overlap lease conflicts with computation SR propagation");
@@ -612,6 +654,7 @@ private:
 
     bool frozen_{false};
     bool timed_leases_{false};
+    std::set<std::uint16_t> forward_only_;
     MixedPageFloors mixed_floors_;
     std::set<std::size_t> mixed_native_streams_;
     std::set<std::size_t> result_streams_;

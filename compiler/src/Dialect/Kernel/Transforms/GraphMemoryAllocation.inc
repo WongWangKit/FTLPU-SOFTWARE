@@ -6,7 +6,7 @@
            const std::vector<mlir::DictionaryAttr> &exportSources = {},
            llvm::ArrayRef<I> concurrentReadSlices = {},
            bool sharePrePvQueues = false, bool preferInwardTap = false,
-           bool tryPeerReceive = false) {
+           bool tryPeerReceive = false, std::optional<Key> waveSource = {}) {
     if (prototype)
       hemisphere = text(prototype, "hemisphere");
     const auto *fixed=columnHome(key);
@@ -335,7 +335,9 @@
         }
       }
     }
-    if (auto peers=widePortPeers.find(key); peers!=widePortPeers.end()) {
+    // An external operand is stored as an ingress binding. Recover its
+    // producer for soft port ranking, never for lifetime or alias checks.
+    if (auto peers=widePortPeers.find(waveSource.value_or(key)); peers!=widePortPeers.end()) {
       std::set<I> busy;
       for (const auto &peer:peers->second)
         if (auto home=cache.find(peer); home!=cache.end())
@@ -940,6 +942,7 @@
       request.search_rows=false;
       request.row_candidates.clear();
     }
+    if(!fixed)preferPanelPorts(key,planes,homes);
     for (auto [allocationBank,first] : homes) {
       if(!fixed && columnQueueOccupied(allocationBank,first,planes))continue;
       if (key.second<=-760 && key.second>=-762 && usedProjectionBands) {

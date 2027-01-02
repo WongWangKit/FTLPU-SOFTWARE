@@ -1,6 +1,7 @@
 #include "ftlpu/software/runtime/queue_phase_release.hpp"
 #include "ftlpu/software/runtime/common_page_storage.hpp"
 #include "ftlpu/software/runtime/planar_input_batch.hpp"
+#include "ftlpu/software/runtime/planar_input_footprint.hpp"
 #include "ftlpu/software/runtime/c2c_packet_routes.hpp"
 #include "ftlpu/software/runtime/model_session.hpp"
 #include "ftlpu/software/runtime/moe_tile_execution.hpp"
@@ -873,8 +874,10 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
       program.native_compute_images.empty() || !program.routing_descriptors.empty() ||
       !plan.states.empty() || !prefetched_inputs_.empty() ||
       std::getenv("FTLPU_DISABLE_PLANAR_INPUT_BATCH")) return false;
-  // No reordering across a copy, table lookup, resident alias or recurrent
-  // state. For immutable matrix edges, prove address and queue independence.
+  // A proven in-place alias issues no MEM command. It can coexist with
+  // a batch only if every uploaded span is outside its live rows. All
+  // alias validation, lifetime bookkeeping and accounting still run.
+  bool checkedAliases=false;
   std::vector<const SessionInputPlan*> hosts, columns;
   std::optional<std::uint16_t> bank;
   for (const auto& input : plan.inputs) {
@@ -883,6 +886,18 @@ bool ModelSession::try_batch_planar_inputs(const BinaryProgram& program, const S
     if (resident_imports_.contains(input.value)) continue;
     if (table_inputs_.contains(input.value) ||
         indexed_weights_.contains(input.value) || b.role == "prefetch.input") return false;
+    if (input.transfer == SessionTransferKind::DeviceAlias) {
+      if (!checkedAliases && !planar_ingress::static_image(program)) return false;
+      checkedAliases=true;
+      const auto prior=device_values_.find(input.value);
+      if (prior==device_values_.end() || prior->second.target_abi!=program.target_abi ||
+          b.layout!=BindingLayout::Fp16PairPlanar || b.element_type!=BindingElementType::BF16 ||
+          !bindings_physically_alias(prior->second.binding,b) ||
+          prior->second.binding.word_lane_rotation || !prior->second.binding.pieces.empty() ||
+          prior->second.binding.paged_weight || prior->second.binding.initializer!=BindingInitializer::None ||
+          !planar_ingress::independent(program,b)) return false;
+      continue;
+    }
     if (input.transfer == SessionTransferKind::WeightPage && b.paged_weight) continue;
     if (input.transfer != SessionTransferKind::HostUpload || b.paged_weight ||
         (b.layout != BindingLayout::Fp16PairPlanar && b.layout != BindingLayout::Fp32QuadPlanar &&
@@ -1201,11 +1216,8 @@ std::vector<std::uint8_t> ModelSession::download_binding_through_c2c(
   // hemisphere in that regime; faster configurations retain full lane
   // parallelism.  This is a static decision from the executable/runtime
   // hardware parameters and requires no dynamic empty/full protocol.
-  const std::uint64_t vectorDemand =
-      static_cast<std::uint64_t>(runtimeHardware.lpu_clock_mhz) * 100 *
-      hw::kPhysicalVectorBytes;
-  const std::size_t lanesPerHemisphere =
-      effectiveBandwidth < vectorDemand ? 1 : laneCount;
+  const auto lanesPerHemisphere = c2cOutputLanes(
+      laneCount, effectiveBandwidth, runtimeHardware.lpu_clock_mhz, hw::kPhysicalVectorBytes);
   // An issued MEM read cannot stall its SR vector. Reserve enough receive
   // space for the whole diagnostic burst, including at high DDR rates where
   // several TX lanes compete for write credits. Each batch drains before

@@ -381,10 +381,21 @@
           } else if (contract=="read_serial_identity" || contract=="read_mirrored_solve_matrix") {
             const auto required=contract=="read_serial_identity"?text(node.in[idx],"kind"):"fp32_quad_planar";
             const bool score=contract=="read_serial_identity" && idx==0 &&
-                planner.columnFlash && planner.columnQK && node.inputs.size()==1 &&
+                ((planner.columnFlash && planner.columnQK) || planner.panelSoftmaxColumns) &&
+                node.inputs.size()==1 &&
                 node.function && node.function->hasAttr("ftlpu.column_rows") &&
                 planner.nodes[firstRef.node].planarBf16Product && required=="fp32_quad_planar" &&
-                text(home,"hemisphere")=="east" && wordPlaneCount(home)==4;
+                (text(home,"hemisphere")=="east" ||
+                 (planner.panelSoftmaxColumns && text(home,"hemisphere")=="west")) &&
+                wordPlaneCount(home)==4;
+            if(score && planner.panelSoftmaxColumns) {
+              const auto side=fixedDrainLayout({firstRef.node,firstRef.output}).second;
+              if(side!=text(home,"hemisphere") || field(home,"instruction_count")!=value.shape[0] ||
+                 field(home,"bank_tile_rows") || field(home,"address_stride",1)!=1 ||
+                 field(home,"broadcast_row_repeat"))
+                throw GraphSramAllocationFailure("panel score owner or bounds changed at "+node.name);
+              node.function->setAttr("ftlpu.single_score_input",s.b.getUnitAttr());
+            }
             if (text(home,"kind")!=required || (!score && text(home,"hemisphere")!="both") ||
                 (contract=="read_mirrored_solve_matrix" && wordPlaneCount(home)!=4) ||
                 home.get("storage_offset") || home.get("storage_shape") || home.get("planar_read"))

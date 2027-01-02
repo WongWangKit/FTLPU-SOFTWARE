@@ -93,6 +93,17 @@ class Status(unittest.TestCase):
         self.assertIn("Qwen4",{c["sheet"] for c in view})
         self.assertFalse({"Qwen2.5","Qwen3.5","部署就绪度","覆盖度矩阵"} & {s["title"] for s in self.book["sheets"]})
 
+    def test_mixed_sheet_excludes_archived_models_only(self):
+        cases = [
+            {"sheet": "Kernel IR", "data": {"model": model}}
+            for model in ("Qwen2.5-1.5B", "Qwen3.5", "Qwen-3.5-MoE",
+                          "Qwen3", "Qwen4", "Qwen3.50", "Qwen4-3.5B")
+        ]
+        book = {"sheets": [{"title": "Kernel IR", "group": "extra/kernel"}]}
+        view = s.active_view(book, cases)
+        self.assertEqual(view, cases[3:])
+        self.assertEqual(len(cases), 7)
+
     def test_html_links_and_embedding(self):
         self.cases[0]["tracking"]["blocker"] = "</script><script>alert(1)</script>"
         s.materialize(self.book, self.cases, s.OUT)
