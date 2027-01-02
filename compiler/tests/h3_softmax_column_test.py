@@ -17,7 +17,8 @@ def check_strict(icu, columns, frames, mixed, root):
     import h3_strict_columns as strict
 
     programs = list(trace.rows(icu/"vxm_program.csv"))
-    trains = strict.memory_trains(icu, trace.rows)
+    logical = trace.operand_rows(icu, trace.graph_plan(root), trace.rows)
+    trains = strict.memory_trains(icu, logical)
     names = {}
     nodes = trace.graph_plan(root)["nodes"]
     pairs, shared = strict.dual_heads(nodes)
@@ -168,7 +169,7 @@ def check_strict(icu, columns, frames, mixed, root):
             rejects.append((solo, "lhs_index", "0"))
     with patch.object(strict, "memory_trains", return_value=trains):
         def verify():
-            strict.audit(icu, trace.rows, programs, columns, names, shared)
+            strict.audit(icu, logical, programs, columns, names, shared)
 
         verify()
         for op, key, value in rejects:
@@ -250,7 +251,8 @@ def check(root, *, strict_only=False):
     trace.check_full_attention(data, root, icu)
     frames = defaultdict(list)
     original = trace.rows
-    columns = list(original(icu / "vxm_columns.csv"))
+    logical = trace.operand_rows(icu, trace.graph_plan(root), original)
+    columns = list(logical(icu / "vxm_columns.csv"))
     for op in columns:
         frames[int(op["accept_cycle"])].append(op)
     mixed = set(data["stats"]["paired_score_accepts"])

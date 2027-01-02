@@ -1,4 +1,6 @@
 tools/setup_frontend_linux.sh text eol=lf
+compiler/tests/h3_block_run.sh text eol=lf
+compiler/tests/h3_block_ranges_build.sh text eol=lf
 # Preserve the exact bytes referenced by sealed numerical acceptance hashes.
 results/mem_parameterization/**/summary.json -text whitespace=cr-at-eol
 results/mem_parameterization/generated_config/*.json -text whitespace=cr-at-eol

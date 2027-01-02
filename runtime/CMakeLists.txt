@@ -21,6 +21,8 @@ add_library(ftlpu_cmodel_static STATIC
     src/cmodel/cmodel_static.cpp
     "${FTLPU_CMODEL_DIR}/src/mem/sram.cpp"
     "${FTLPU_CMODEL_DIR}/src/system/stream_topology_builder.cpp")
+find_package(Threads REQUIRED)
+target_link_libraries(ftlpu_cmodel_static PUBLIC Threads::Threads)
 
 add_executable(gdn_vector32_solve_system_test tests/runtime/gdn_vector32_solve_system_test.cpp)
 add_executable(gdn_native_chunkwise_test tests/runtime/gdn_native_chunkwise_test.cpp)
@@ -79,6 +81,7 @@ set(FTLPU_CMODEL_CONSUMER_SOURCES
     tests/runtime/csa2_indexer_radix_test.cpp
     tests/runtime/csa2_radix_select_test.cpp
     tests/runtime/resident_stage_pair_runner.cpp
+    tests/runtime/planar_ddr_link_test.cpp
     examples/binary_inspect.cpp
     examples/binary_repack.cpp
     examples/icu_program_export.cpp
@@ -223,6 +226,10 @@ if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
     target_link_libraries(nvx2_overlap_test PRIVATE ftlpu_software)
     add_test(NAME nvx2_overlap_test COMMAND $<TARGET_FILE:nvx2_overlap_test>)
 endif()
+
+add_executable(resident_column_map_test tests/runtime/resident_column_map_test.cpp)
+target_link_libraries(resident_column_map_test PRIVATE ftlpu_software)
+add_test(NAME resident_column_map_test COMMAND $<TARGET_FILE:resident_column_map_test>)
 
 add_executable(native_compute_image_test tests/runtime/native_compute_image_test.cpp)
 target_link_libraries(native_compute_image_test PRIVATE ftlpu_software)
@@ -672,6 +679,9 @@ target_link_libraries(hf_decoder_stack_checkpoint_test
 add_executable(compiled_stage_file_runner tests/runtime/compiled_stage_file_runner.cpp)
 add_executable(resident_stage_pair_runner tests/runtime/resident_stage_pair_runner.cpp)
 target_link_libraries(resident_stage_pair_runner PRIVATE ftlpu_software)
+add_executable(planar_ddr_link_test tests/runtime/planar_ddr_link_test.cpp)
+target_link_libraries(planar_ddr_link_test PRIVATE ftlpu_software)
+add_test(NAME planar_ddr_word_order COMMAND planar_ddr_link_test --word-order)
 add_executable(model_session_row_table_test tests/runtime/model_session_row_table_test.cpp)
 target_link_libraries(model_session_row_table_test PRIVATE ftlpu_software)
 add_test(NAME model_session_row_table_test COMMAND model_session_row_table_test)
@@ -765,7 +775,7 @@ target_link_libraries(expert_row_io_test PRIVATE ftlpu_software)
 set_property(TARGET
     ftlpu_software ftlpu_moe_run ftlpu_icu_program_export
     ftlpu_binary_inspect ftlpu_binary_repack compiled_program_link_check
-    compiled_stage_file_runner compiled_batch_file_runner resident_stage_pair_runner
+    compiled_stage_file_runner compiled_batch_file_runner resident_stage_pair_runner planar_ddr_link_test
     routing_select_file_runner indexed_weight_file_runner indexed_attention_file_runner
     packed_fp4_weight_file_runner
     PROPERTY FTLPU_USES_CODEGEN FALSE)

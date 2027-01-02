@@ -167,6 +167,8 @@ struct Storage {
     int64_t broadcastHeadBase = 0;
     int64_t broadcastHeadStride = 1;
     std::optional<analysis::PlanarReadPlan> access;
+    int64_t broadcastTailStart = 0;
+    int64_t physicalRows = 0;
 };
 
 // A matrix word carries 32 independent value components. Only the row
@@ -194,7 +196,9 @@ Storage storageOf(mlir::DictionaryAttr p)
         p.getAs<mlir::IntegerAttr>("broadcast_row_repeat") ? p.getAs<mlir::IntegerAttr>("broadcast_row_repeat").getInt() : 0,
         p.getAs<mlir::IntegerAttr>("broadcast_head_base") ? p.getAs<mlir::IntegerAttr>("broadcast_head_base").getInt() : 0,
         p.getAs<mlir::IntegerAttr>("broadcast_head_stride") ? p.getAs<mlir::IntegerAttr>("broadcast_head_stride").getInt() : 1,
-        analysis::decodePlanarRead(p)};
+        analysis::decodePlanarRead(p),
+        p.getAs<mlir::IntegerAttr>("broadcast_tail_start") ? p.getAs<mlir::IntegerAttr>("broadcast_tail_start").getInt() : 0,
+        p.getAs<mlir::IntegerAttr>("instruction_count") ? p.getAs<mlir::IntegerAttr>("instruction_count").getInt() : 0};
 }
 
 #include "PlanarAccessEmitter.hpp"
@@ -336,7 +340,9 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
                 const bool wordPacked=packed && !(rowCoefficient && value==op.getRhs());
                 mlir::NamedAttrList a(placement(r, type, storage.slice, storage.both ? "both" : storage.west ? "west" : "east", storage.bank, wordPacked, wordElements));
                 a.set("base_row", r.getI64IntegerAttr(storage.base));
-                if(storage.broadcastRowRepeat)
+                if(storage.broadcastTailStart)
+                    a.set("instruction_count",r.getI64IntegerAttr(storage.physicalRows));
+                else if(storage.broadcastRowRepeat)
                     a.set("instruction_count",r.getI64IntegerAttr(storage.broadcastHeadBase+
                         (type.getDimSize(0)/storage.broadcastRowRepeat-1)*storage.broadcastHeadStride+1));
                 if(storage.tokenPartition) a.set("kind",r.getStringAttr("token_partition_planar"));
@@ -363,7 +369,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
     if (op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows")) {
         if(!packed || packedColumns!=1) return op.emitError("NVX2 row geometry");
         bool products=op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_products");
-        if(products) {
+        if(products || op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_adds")) {
             for(auto stage:chain.drop_front()) {
                 for(auto [port,v]:llvm::enumerate(stage->getOperands())) {
                     if(!llvm::isa<mlir::BlockArgument>(v))continue;
@@ -588,10 +594,19 @@ mlir::LogicalResult planVectorAluMemory(mlir::func::FuncOp function,
     for (auto op : ops)
         for (auto value : {op.getLhs(), op.getRhs()}) {
             if (!llvm::isa<mlir::BlockArgument>(value) || storage.contains(value)) continue;
-            if (inputSlot >= 4) return op.emitError("vector graph currently supports at most four external inputs");
+            // A fifth argument of a normalized affine chain or ordered sum
+            // has its own bank and its own pair of input streams. The
+            // normal scratch search below excludes that occupied bank.
+            const bool fifth=inputSlot==4 && packed && target.memory().banks_per_slice>1 &&
+                (function->hasAttrOfType<mlir::UnitAttr>("ftlpu.channel_affine") ||
+                 function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_adds")) &&
+                function->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows") &&
+                function.getNumArguments()==5 && value==function.getArgument(4);
+            if (inputSlot >= 4 && !fifth)
+                return op.emitError("vector graph currently supports at most four external inputs");
             storage[value] = ops.size() == 1
                 ? Storage{inputSlot == 0 ? 0 : 8, 0, false}
-                : Storage{4 * inputSlot, 0, true};
+                : fifth ? Storage{0,1,true} : Storage{4 * inputSlot, 0, true};
             ++inputSlot;
         }
     auto previousResult=function->getAttrOfType<mlir::IntegerAttr>("ftlpu.previous_vector_result");

@@ -23,6 +23,10 @@
             end = std::max(end, use->second);
     }
     if (llvm::any_of(finals, aliases)) end = planner.nodes.size();
+    // A linked entry may read the operand after this call returns.
+    if (planner.panelHoldInputs && planner.isArgument(value) &&
+        value.dtype=="bf16" && (value.constant==1 || value.constant==2))
+      end = planner.nodes.size();
     return end;
   }
   Static input(const Tensor &t, mlir::DictionaryAttr original,
@@ -31,7 +35,8 @@
                const std::vector<mlir::DictionaryAttr> &forbiddenQueues = {},
                bool resolveOverlapNative = false, bool mirroredBinding = false,
                bool fixedSourceBinding = false, bool nativeBroadcast = false,
-               llvm::ArrayRef<I> concurrentReadSlices = {}, bool preferInwardTap = false) {
+               llvm::ArrayRef<I> concurrentReadSlices = {}, bool preferInwardTap = false,
+               std::optional<Key> waveSource = {}) {
     directLastUse = externalLastUse(t, directLastUse);
     if(std::getenv("FTLPU_GRAPH_PROGRESS"))llvm::errs()<<"graph: binding "<<name<<" bytes="<<t.data.size()<<"\n";
     // A later independent projection may already have an immutable C2C home
@@ -176,7 +181,16 @@
     }
     auto p = original;
     I index = inputs.size();
-    if (sharedActivation) {
+    if (retainedInputs.count(t.constant)) {
+      const Key origin{t.constant,t.sourceOffset};
+      auto it=residentInputs.find(origin);
+      if(it==residentInputs.end() || t.shape!=V{it->second.rows,s.target.memory().bytes_per_word} ||
+         t.bytes()!=I(it->second.slices.size()) || !consumedResidentInputs.insert(origin).second ||
+         !residentPins.emplace(Key{-2,index},it->second).second)
+        throw GraphSramAllocationFailure("incompatible resident source: "+name);
+      last[{-2,index}]=I(planner.nodes.size());
+      p=allocate({-2,index},t,it->second.side,1,{},forbiddenQueues);
+    } else if (sharedActivation) {
       last[{-2,index}] = activationLastUse;
       auto prototype = s.change(activationPrototype,J{{"hemisphere","east"},
           {"bank",1},{"base_row",0}});
@@ -267,7 +281,7 @@
         p = allocate({-2, index}, t, text(p, "hemisphere"), !scalar(p),
                    forbiddenQueues.empty() && text(p,"kind")!="token_partition_east_first_planar" &&
                        text(p,"kind")!="token_partition_planar" && !(text(p,"kind")=="fp16_pair_planar" && slices(p).size()>2)
-                       ?mlir::DictionaryAttr{}:p,forbiddenQueues,{}, {},false,preferInwardTap);
+                       ?mlir::DictionaryAttr{}:p,forbiddenQueues,{}, {},false,preferInwardTap,false,waveSource);
       } catch(const GraphSramAllocationFailure&) {
         // A mirrored immutable vector need not occupy both fabrics from
         // program start. Retain a single-side planar upload and let the

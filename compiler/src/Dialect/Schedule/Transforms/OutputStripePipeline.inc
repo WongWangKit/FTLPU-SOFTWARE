@@ -204,33 +204,39 @@ auto interleaveOutputWave=[&]() {
     V rank(jobCount);
     for(I k=0;k<jobCount;++k)rank[order[k]]=k;
     std::vector<Path> state(jobCount+1,Path{infinity,0,0,{},{}});
+    auto earlier=[&](I end,I plan,const Path &prior) {
+      return end+receivePenalty[plan]<prior.end+receivePenalty[prior.group];
+    };
     for(const auto &[plan,pos]:groupOrders) {
       const auto &pinned=reservations[plan];
       I drain=left,prefix=initial;
       for(auto [id,time]:pinned)prefix=std::max(prefix,rank[id]+1);
       for(I k=0;k<jobCount;++k) {
         I j=order[k];
-        if(k>=prefix && drain+guard<state[k].end)
+        if(k>=prefix && earlier(drain+guard,plan,state[k]))
           state[k]={drain+guard,k,plan,pos,{}};
         drain=std::max(drain,pos[j]+jobs[j].end-jobs[j].at);
       }
     }
     // Each remaining opening has an immutable minimum duration even
     // with perfect overlap. Skip cuts that cannot beat the incumbent.
-    I deadline=pages[depth].begin-(pageEnd?next-pageEnd:right-done-guard);
+    const I incumbent=pages[depth].begin-(pageEnd?next-pageEnd:right-done-guard)
+                      +receivePenalty[pageEpoch];
+    I deadline=incumbent;
     for(I a=0;a<depth;++a)deadline-=pages[a].limit-pages[a].begin;
     for(I a=0;a<depth;++a) {
       auto &p=pages[a];
       deadline+=p.limit-p.begin;
       auto nextState=std::vector<Path>(jobCount+1,Path{infinity,0,0,{},{}});
       for(I i=initial;i<=jobCount;++i)if(state[i].end!=infinity) {
-        if(state[i].end+p.limit-p.begin>=deadline)continue;
+        const I cost=receivePenalty[state[i].group];
+        if(state[i].end+p.limit-p.begin+cost>=deadline)continue;
         auto path=state[i];path.starts.push_back(path.end);
         I base=path.end+p.stop-p.begin;
         auto cal=p.ports;
         I span=p.limit-p.stop;
         auto record=[&](I j){
-          if(base+span>=nextState[j].end)return;
+          if(!earlier(base+span,path.group,nextState[j]))return;
           path.end=base+span;
           nextState[j]=path;
         };
@@ -304,7 +310,7 @@ auto interleaveOutputWave=[&]() {
           }
           path.pos[j]=base+t;
           span=std::max(span,t+job.end-job.at+guard);
-          if(base+span>=deadline)break;
+          if(base+span+cost>=deadline)break;
           record(k+1);
         }
       }
@@ -312,7 +318,8 @@ auto interleaveOutputWave=[&]() {
     }
     const auto &path=state.back();
     const I until=pages[depth].begin;
-    if(path.end>=until-(pageEnd?next-pageEnd:right-done-guard))return;
+    if(path.end==infinity || I(path.starts.size())!=depth || path.end>=until ||
+       path.end+receivePenalty[path.group]>=incumbent)return;
     outputJobs.clear();outputAdvance.clear();
     bufferedOutputJobs.clear();
     for(I k=path.firstCut;k<jobCount;++k) {

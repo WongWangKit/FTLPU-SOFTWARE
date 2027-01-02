@@ -1,0 +1,256 @@
+{
+  "browser": "159.0.4402.55",
+  "file": "81ae06026d82b8ef604c7c8578cf182181ead3bc45af787abeb03e76427ea709",
+  "views": [
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        -8078.4,
+        546638.4
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 2856,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        0,
+        16222
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 531,
+      "stages": [
+        "msa · 含外存 / 净窗口\n\n16,222 / 7,370 拍\nMXM 0.000% / 0.000%\nVXM 16.680% / 36.714%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        16222,
+        232898
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 2690,
+      "stages": [
+        "attention · 含外存 / 净窗口\n\n216,676 / 157,558 拍\nMXM 60.640% / 83.393%\nVXM 8.080% / 11.112%\n有效 MAC 57.231% / 78.705%"
+      ]
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        232898,
+        235143
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 313,
+      "stages": [
+        "res1 · 含外存 / 净窗口\n\n2,245 / 1,907 拍\nMXM 0.000% / 0.000%\nVXM 30.290% / 35.658%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        235143,
+        243347
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 824,
+      "stages": [
+        "mlp · 含外存 / 净窗口\n\n8,204 / 7,386 拍\nMXM 0.000% / 0.000%\nVXM 32.982% / 36.634%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        243347,
+        501180
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 1665,
+      "stages": [
+        "ffn · 含外存 / 净窗口\n\n257,833 / 187,331 拍\nMXM 71.209% / 98.008%\nVXM 2.839% / 3.908%\n有效 MAC 70.058% / 96.425%"
+      ]
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        501180,
+        503856
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 240,
+      "stages": [
+        "res2 · 含外存 / 净窗口\n\n2,676 / 2,211 拍\nMXM 0.000% / 0.000%\nVXM 25.411% / 30.755%\n有效 MAC 0.000% / 0.000%"
+      ]
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        8852,
+        16222
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 805,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        22558,
+        232898
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 2721,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        233236,
+        235143
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 285,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        235961,
+        243347
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 805,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        250753,
+        501180
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 1644,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        501645,
+        503856
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 583,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        503856,
+        538560
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 35,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        162074,
+        181020
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 1527,
+      "stages": []
+    },
+    {
+      "events": 225611,
+      "core": true,
+      "range": [
+        303826,
+        479612
+      ],
+      "canvas": [
+        1115,
+        647
+      ],
+      "colors": 1613,
+      "stages": []
+    }
+  ],
+  "board_link": true,
+  "bookmarks": [
+    [
+      "QKV → O",
+      162074,
+      181020
+    ],
+    [
+      "W1 ↔ W2",
+      303826,
+      479612
+    ]
+  ],
+  "exported": "16db85fd22c5b36f1550c829b4bc2aba4e1febfdf176e57fb6a86ecc26bd8def"
+}

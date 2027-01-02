@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import platform
 import re
+import shutil
 import subprocess
 import time
 import traceback
@@ -163,7 +164,7 @@ def _compare(wrapped, exported, inputs, program, rtol, atol, output=None,
     return metrics
 
 
-def backend_arguments(tool, options):
+def backend_arguments(tool, options, *, row_program=False):
     """Forward explicit target settings to C++. Leave unspecified policy to the compiler."""
     if options is None:
         return []
@@ -177,7 +178,12 @@ def backend_arguments(tool, options):
             if not path.is_file():
                 raise ValueError(f"missing backend target configuration: {path}")
             value = tool_path(path, tool)
-        elif key not in ("sxm_architecture", "icu_compression", "mxm_execution"):
+        elif row_program and key in ("row_tile_trials", "row_storage_bytes", "row_bandwidth_mbps",
+                                      "row_ingress_mbps", "row_egress_mbps"):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"invalid backend option {key}")
+            value = str(value)
+        elif key not in ("sxm_architecture", "icu_compression", "mxm_execution", "projection_paging"):
             raise ValueError(f"unsupported backend option {key}")
         if not isinstance(value, str) or not value or value.startswith("-"):
             raise ValueError(f"invalid backend option {key}")
@@ -208,7 +214,12 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
                  rtol=1e-4, atol=1e-5, backend_tool=None, backend_pipeline="ftlpu-verify-kernel",
                  attention_precision=None, capture_only=False, state=None, input_provenance=None,
                  materialize_inputs=False, backend_options=None):
-    """Export an HF configuration, nn.Module, ExportedProgram or trusted PT2 path."""
+    """Export an HF configuration, nn.Module, ExportedProgram or trusted PT2 path.
+
+    Use backend_pipeline="ftlpu-row-program" with the verifier ftlpu_opt and
+    backend_options={"target_config": ...} for a compiled row program. The
+    sibling ftlpu-compile selects the strategy from the verified Kernel.
+    """
     output = Path(output)
     require_empty_output(output)
     hf_config = isinstance(model, dict)
@@ -222,7 +233,16 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
             raise ValueError("an additional backend pipeline requires --backend-tool")
         if backend_options and backend_pipeline == "ftlpu-verify-kernel":
             raise ValueError("backend options require an explicit backend pipeline")
-        flags = backend_arguments(backend_tool, backend_options)
+        row_program = backend_pipeline == "ftlpu-row-program"
+        flags = backend_arguments(backend_tool, backend_options, row_program=row_program)
+        if row_program:
+            if "--target-config" not in flags:
+                raise ValueError("a row program requires target_config")
+            opt = Path(shutil.which(str(backend_tool)) or backend_tool)
+            compiler = opt.with_name("ftlpu-compile" + opt.suffix)
+            if not compiler.is_file():
+                raise ValueError(f"missing row compiler next to the Kernel verifier: {compiler}")
+            compiler = compiler.resolve()
     with report.stage("loading"):
         import torch
         from .capture import load_archive
@@ -364,7 +384,23 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
             program = load_saved_program(output, manifest)
             report.value["numerical_verification"] = {"status": "passed", **_compare(
                 wrapped, exported, inputs, program, rtol, atol, output, config["verification"])}
-    if materialize_inputs:
+    if row_program:
+        # Use the export signature to keep keyword and nested inputs in the
+        # exact same ABI order as ordinary Kernel lowering. Never select a
+        # graph family, tile count, memory layout or schedule in Python.
+        from .kernel import tool_path
+        with report.stage("input_binding") as stage:
+            bindings = _backend_inputs(exported, capture, inputs)
+            if bindings is None:
+                raise ValueError("a row program requires a complete example invocation")
+            stage["input_binding"] = "caller" if inputs is not None else "exported_program"
+            files = module.materialize_inputs(output, bindings, tool=compiler)
+            if any("\n" in p or "\r" in p for p in files):
+                raise ValueError("invalid line break in logical input path")
+            # The device packer owns inputs.txt. Keep its logical operand
+            # list in a distinct namespace even in the same directory.
+            (output / "logical_inputs.txt").write_text("".join(f"{p}\n" for p in files), encoding="utf-8")
+    elif materialize_inputs:
         with report.stage("input_binding"):
             if inputs is None or module is None or backend_pipeline != "ftlpu-verify-kernel":
                 raise ValueError("materialize_inputs requires an example invocation and Kernel export")
@@ -374,14 +410,20 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
     if backend_pipeline != "ftlpu-verify-kernel":
         from .kernel import tool_path
         with report.stage("backend") as stage:
-            bindings = _backend_inputs(exported, capture, inputs)
-            stage["input_binding"] = "unbound"
-            if bindings is not None:
-                stage["input_binding"] = "caller" if inputs is not None else "exported_program"
-                kernel = module.bind(output, bindings, tool=backend_tool)
-            command = [str(backend_tool), "--input", tool_path(kernel, backend_tool),
-                       "--output", tool_path(output / "backend.mlir", backend_tool), "--pipeline", backend_pipeline,
-                       *flags]
+            if row_program:
+                artifact = output / "row_program.json"
+                command = [str(compiler), "--input-stage", "kernel", "--input", tool_path(kernel, compiler),
+                           "--logical-inputs", tool_path(output / "logical_inputs.txt", compiler),
+                           "--emit-row-program", "--output", tool_path(artifact, compiler), *flags]
+            else:
+                bindings = _backend_inputs(exported, capture, inputs)
+                stage["input_binding"] = "unbound"
+                if bindings is not None:
+                    stage["input_binding"] = "caller" if inputs is not None else "exported_program"
+                    kernel = module.bind(output, bindings, tool=backend_tool)
+                artifact = output / "backend.mlir"
+                command = [str(backend_tool), "--input", tool_path(kernel, backend_tool),
+                           "--output", tool_path(artifact, backend_tool), "--pipeline", backend_pipeline, *flags]
             stage["command"] = command
             result = subprocess.run(command, capture_output=True)
             (output / "backend.stdout.txt").write_bytes(result.stdout)
@@ -391,8 +433,15 @@ def export_model(model, output, *, example_inputs=None, verify_numerics=False,
                 detail = result.stderr.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"backend failed with exit code {result.returncode}: "
                                    f"{detail[:1200]} (see backend.stderr.txt)")
-            if not (output / "backend.mlir").is_file():
-                raise RuntimeError("backend reported success without producing backend.mlir")
+            if not artifact.is_file():
+                raise RuntimeError(f"backend reported success without producing {artifact.name}")
+            if row_program:
+                program = json.loads(artifact.read_bytes())
+                if not isinstance(program, dict) or not isinstance(program.get("format"), str):
+                    raise RuntimeError("missing row program format")
+                stage["row_program"] = artifact.name
+                stage["format"] = program["format"]
+                stage["device_execution"] = False
             report.value["backend_verification"] = {"status": "passed", "pipeline": backend_pipeline}
     if verify_numerics:
         with report.stage("bundle_sealing"):

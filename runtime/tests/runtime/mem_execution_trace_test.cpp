@@ -1,6 +1,8 @@
 #include "ftlpu/software/runtime/binary.hpp"
 #include "ftlpu/software/runtime/cmodel_runtime.hpp"
 
+#include "ftlpu/software/runtime/runtime_execution_trace.hpp"
+
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -13,6 +15,65 @@ namespace {
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void check_issue_reuse(ftlpu::TspSliceSystem& system, std::filesystem::path path)
+{
+    using namespace ftlpu::software::runtime;
+    BinaryProgram program;
+    RuntimeExecutionTrace trace;
+    trace.reset(program);
+    trace.set_window(1, 15);
+    trace.vxm_log() << " SL=0 load=1 execute=1 done=1 columns=1\n";
+    trace.sample(system, 2, true);
+    const auto& current = trace.native_issues();
+    require(current.size() == 3 && current[0].opcode == "NVX2_CONFIGURE"
+            && current[1].opcode == "NVX2_EXECUTE" && current[2].opcode == "NVX2_DONE",
+            "missing simultaneous native launch labels");
+    trace.vxm_log() << " SL=0 load=0 execute=0 done=1\n";
+    trace.sample(system, 3, true);
+    require(current.size() == 1 && current[0].opcode == "NVX1_DONE"
+            && current[0].resource == "VXM.Done", "stale native issue after a shorter edge");
+    BinaryWeightPageUse page;
+    page.binding_index = 32;
+    page.page_index = 3;
+    page.bank = 1;
+    page.ready_cycle = 91;
+    trace.sample(system, 4, false, &page);
+    require(current.empty(), "page hold replayed a launch");
+    trace.sample(system, 5, false, &page);
+    // Same object with different values. Each field participates in the key.
+    ++page.ready_cycle;
+    trace.sample(system, 6, false, &page);
+    page.bank = 0;
+    trace.sample(system, 7, false, &page);
+    ++page.page_index;
+    trace.sample(system, 8, false, &page);
+    ++page.binding_index;
+    trace.sample(system, 9, false, &page);
+    trace.sample(system, 10, false);
+    trace.record_interval(11, 12, "q,\"x\"", "\"quoted\" text,\nlast\"");
+    trace.vxm_log() << " SL=0 load=1 execute=0 done=0\n";
+    trace.sample(system, 14, true);
+    require(current.size() == 1, "last native event was not observed");
+    trace.sample(system, 16, true);
+    require(current.empty(), "window end leaked old launches");
+    trace.begin_segment(program, 12, true);
+    trace.sample(system, 1, false, &page);
+    path += ".launch.csv";
+    trace.write_csv(path);
+    std::ifstream input(path);
+    const std::string csv{std::istreambuf_iterator<char>(input), {}};
+    for (const char* fragment : {
+            "4,6,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=3 bank=1 consumer_cycle=91 source=runtime issues=2",
+            "6,7,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=3 bank=1 consumer_cycle=92 ",
+            "7,8,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=3 bank=0 consumer_cycle=92 ",
+            "8,9,\"ICU.PageReadyWait\",\"wait=page_ready binding=32 page=4 bank=0 consumer_cycle=92 ",
+            "9,10,\"ICU.PageReadyWait\",\"wait=page_ready binding=33 page=4 bank=0 consumer_cycle=92 ",
+            "10,11,\"ICU.PageReadyWait\",\"wait=page_ready source=runtime issues=1",
+            "11,12,\"q,\"\"x\"\"\",\"\"\"quoted\"\" text,\nlast\"\" source=runtime",
+            "9,10,\"ICU.PageReadyWait\",\"wait=page_ready binding=33 page=4 bank=0 consumer_cycle=92 source=runtime issues=2\",\"repeat2d\",1,0,0,2,4,"})
+        require(csv.find(fragment) != std::string::npos, fragment);
 }
 
 } // namespace
@@ -58,7 +119,11 @@ try {
                 static_cast<std::uint8_t>(0x80 + tile * 8 + lane));
         }
     }
-    runtime.run_cycles(16);
+    // The original 16-edge window ends at tile 13 on a 20-tile MAX.
+    // Keep it on small configurations and include the last transfer on
+    // larger ones. The issue and per-tile commit cycles remain exact.
+    const auto edges = program.max_cycle + hw::kTileRows;
+    runtime.run_cycles(edges > 16 ? edges : 16);
 
     const auto path = std::filesystem::path(argv[1]);
     std::filesystem::create_directories(path.parent_path());
@@ -91,13 +156,20 @@ try {
             && csv.find(",E,4,0,write,0,\"sram\",\"write_commit\",\"Write\",41,E,3,")
                 != std::string::npos,
         "MEM SRAM write commit was not traced");
-    for (std::size_t tile = 0; tile < hw::kTileRows; ++tile)
+    for (std::size_t tile = 0; tile < hw::kTileRows; ++tile) {
+        const auto commit = "\n" + std::to_string(2 + tile) + ",E,4,0,write," +
+            std::to_string(tile) + ",\"sram\",\"write_commit\",\"Write\",41,E,3,";
+        const auto at = csv.find(commit);
+        require(at != std::string::npos && csv.find(commit, at + 1) == std::string::npos,
+                "expected one MEM write on the exact tile commit edge");
         for (std::size_t lane = 0; lane < hw::kLanesPerTile; ++lane)
             require(system.read_mem_sram_lane_byte(
                         Hemisphere::East, 4, 0, tile, 41, lane)
                     == static_cast<std::uint8_t>(0x10 + tile * 8 + lane),
                 "traced MEM write did not commit the expected SRAM byte");
+    }
 
+    check_issue_reuse(system, path);
     std::cout << "mem_execution_trace_test passed: " << path << '\n';
     return 0;
 } catch (const std::exception& error) {

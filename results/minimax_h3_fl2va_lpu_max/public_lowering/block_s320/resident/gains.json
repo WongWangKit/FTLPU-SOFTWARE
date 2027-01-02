@@ -1,0 +1,170 @@
+{
+  "measured": "26ed5189af7a2c3a030d0f2656d3b57223c03d8c9debfafda347636b91499253",
+  "sequence": [
+    32,
+    32,
+    256
+  ],
+  "stages": {
+    "msa": {
+      "modulation_words": 34,
+      "gain_words": 17,
+      "gain_bf16": true,
+      "bytes": 76160,
+      "reads": 32640,
+      "sides": {
+        "E": 5440,
+        "W": 10880
+      },
+      "timing": {
+        "input": 10861,
+        "host_input": 10861,
+        "ddr_load": 0,
+        "invocation": 7430,
+        "ready": 18291,
+        "store": 0,
+        "end": 18291,
+        "pure_wait": 0,
+        "page_wait_with_arithmetic": 0,
+        "holds": 0,
+        "net": 7430,
+        "mxm_slots": 0,
+        "vxm_slots": 43293,
+        "mxm_ticks": 0,
+        "vxm_ticks": 4846,
+        "vxm_busy": 5736,
+        "simultaneous": 0,
+        "net_idle": 2584,
+        "sxm_ticks": 4404
+      },
+      "packing": {
+        "groups": {
+          "2": 1,
+          "3": 5
+        },
+        "terminal_frames": 6,
+        "word_rows": 5440
+      }
+    },
+    "res1": {
+      "modulation_words": 17,
+      "gain_words": 0,
+      "gain_bf16": false,
+      "bytes": 32640,
+      "reads": 10880,
+      "sides": {
+        "E": 3200,
+        "W": 2240
+      },
+      "timing": {
+        "input": 402,
+        "host_input": 402,
+        "ddr_load": 0,
+        "invocation": 1955,
+        "ready": 2357,
+        "store": 0,
+        "end": 2357,
+        "pure_wait": 0,
+        "page_wait_with_arithmetic": 0,
+        "holds": 0,
+        "net": 1955,
+        "mxm_slots": 0,
+        "vxm_slots": 10880,
+        "mxm_ticks": 0,
+        "vxm_ticks": 1620,
+        "vxm_busy": 1833,
+        "simultaneous": 0,
+        "net_idle": 335,
+        "sxm_ticks": 0
+      },
+      "packing": {
+        "groups": {
+          "3": 3,
+          "4": 2
+        },
+        "terminal_frames": 5,
+        "word_rows": 5440
+      }
+    },
+    "mlp": {
+      "modulation_words": 34,
+      "gain_words": 17,
+      "gain_bf16": true,
+      "bytes": 76160,
+      "reads": 32640,
+      "sides": {
+        "E": 7360,
+        "W": 8960
+      },
+      "timing": {
+        "input": 821,
+        "host_input": 821,
+        "ddr_load": 0,
+        "invocation": 9265,
+        "ready": 10086,
+        "store": 0,
+        "end": 10086,
+        "pure_wait": 0,
+        "page_wait_with_arithmetic": 0,
+        "holds": 0,
+        "net": 9265,
+        "mxm_slots": 0,
+        "vxm_slots": 43293,
+        "mxm_ticks": 0,
+        "vxm_ticks": 4846,
+        "vxm_busy": 5737,
+        "simultaneous": 0,
+        "net_idle": 4419,
+        "sxm_ticks": 4704
+      },
+      "packing": {
+        "groups": {
+          "3": 5,
+          "2": 1
+        },
+        "terminal_frames": 6,
+        "word_rows": 5440
+      }
+    },
+    "res2": {
+      "modulation_words": 17,
+      "gain_words": 0,
+      "gain_bf16": false,
+      "bytes": 32640,
+      "reads": 10880,
+      "sides": {
+        "W": 2240,
+        "E": 3200
+      },
+      "timing": {
+        "input": 511,
+        "host_input": 511,
+        "ddr_load": 0,
+        "invocation": 2540,
+        "ready": 3051,
+        "store": 34454,
+        "end": 37505,
+        "pure_wait": 0,
+        "page_wait_with_arithmetic": 0,
+        "holds": 0,
+        "net": 2540,
+        "mxm_slots": 0,
+        "vxm_slots": 10880,
+        "mxm_ticks": 0,
+        "vxm_ticks": 1560,
+        "vxm_busy": 2246,
+        "simultaneous": 0,
+        "net_idle": 980,
+        "sxm_ticks": 0
+      },
+      "packing": {
+        "groups": {
+          "2": 2,
+          "4": 16
+        },
+        "terminal_frames": 18,
+        "word_rows": 5440
+      }
+    }
+  }
+}

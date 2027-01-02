@@ -137,7 +137,8 @@ const auto service=[&](const Page &part) -> I {
      text(part.home,"hemisphere")!="both")return 0;
   const I bytes=rows*stripes*mem.hemispheres*mem.bytes_per_word;
   if(!bindingBytes.count(part.binding) || bindingBytes.at(part.binding)!=bytes)return 0;
-  return fc::plan::projectionTransferLowerBound(s.target,bytes);
+  return paging && paging.getValue()=="bandwidth" ? stripedPageCycles(rows)
+      : fc::plan::projectionTransferLowerBound(s.target,bytes);
 };
 const auto overlap=[&](const Page &left,const Page &right) {
   I earliest=left.ready;
@@ -146,6 +147,47 @@ const auto overlap=[&](const Page &left,const Page &right) {
       llvm::is_contained(ids,integer(op,"slice")))
     earliest=std::max<I>(earliest,finish(op));
   return std::max<I>(0,left.release-earliest-2*guard-2*(sl-1));
+};
+// The time since the last K page is not all usable. The first page
+// competes with intervening heads; the other bank still serves low-row
+// scratch during the first page. Rank the two arrangements before either
+// lease is collapsed. The linker must still certify every final route.
+const auto splitOpeningPair=[&](const Page &p,const Page &q,I advance) {
+  if(!service(p) || !service(q))return false;
+  const auto epochs=pageReceipts(q.stop);
+  const auto first=epochs.find(p.stop),second=epochs.find(q.stop);
+  if(first==epochs.end() || second==epochs.end())return false;
+  const auto &a=first->second,&b=second->second;
+  if(a.binding!=p.binding || b.binding!=q.binding || b.origin!=a.stop+1 ||
+     a.bank==b.bank || a.queues!=b.queues)return false;
+  auto combined=a.resources();
+  // Credit a shared stop with the faster order, even if either bank
+  // might be unavailable. Keep all shared reverse-stream restrictions.
+  combined.queues=0;
+  auto separate=b.fixed;
+  for(const auto &u:b.uses) {
+    // The column allocator may rename sampled inputs and their plain
+    // reads later. Their physical MEM releases remain in b.fixed. Keep
+    // all FIFO returns, writes and non-movable stream leases here.
+    if(llvm::isa<fc::schedule::NativeVxmFramesOp>(u.op))continue;
+    if(auto m=llvm::dyn_cast<Mem>(u.op);m && m.getOpcode()=="read" &&
+       !u.op->hasAttr("delay3") && !u.op->hasAttr("runtime_prefetch") &&
+       !u.op->hasAttr("address_binding") && !u.op->hasAttr("map_stream") &&
+       !u.op->hasAttr("weight_page") && !u.op->hasAttr("outer_group_size") &&
+       integer(u.op,"wave_count")==1 && integer(u.op,"group_count")==1 &&
+       m.getRepeatInterval()==1)continue;
+    separate.use(u.mask,u.edge);
+  }
+  I retire=p.release;
+  for(Op tile:p.tiles)
+    retire=std::max<I>(retire,compute(tile)+integer(tile,"tokens"));
+  const fc::schedule::HoldPagePair pair{a.traffic,b.traffic};
+  const auto gain=pair.openingGain(combined,separate,retire-b.origin,guard,advance);
+  if(!gain)return false;
+  physicalPlacements.push_back(J{{"role","page_opening_choice"},
+      {"first_binding",p.binding},{"second_binding",q.binding},
+      {"compaction",advance},{"estimated_gain",*gain},{"split",*gain>0}});
+  return *gain>0;
 };
 const auto splitClosingPair=[&](size_t i,I advance) {
   const auto &left=pages[i-1],&right=pages[i],&prev=pages[i-2];
@@ -163,9 +205,11 @@ const auto splitClosingPair=[&](size_t i,I advance) {
       mem.hemispheres*mem.w8a16_weight_slice_count*fc::plan::projection_transfer::dataRxDepth(ddr));
   const I lead=ddr.ddr_read_latency_cycles+fc::schedule::HoldPageTraffic::prefill(
       credits,mem.bytes_per_word,ddr.lpu_clock_mhz,ddr.ddr_peak_bandwidth_mbytes_per_second);
+  // Use the original stop before moving any FIFO capture. The suffix
+  // after the last weight read is included in the shared alternative.
   const I slack=std::max<I>(0,left.stop-prev.release)+lead;
   const I window=overlap(left,right);
-  const I gain=std::min(cost,window)-std::min(cost,slack)-advance;
+  const I gain=fc::schedule::HoldPageTraffic::splitGain(cost,window,slack,advance);
   if(std::getenv("FTLPU_GRAPH_PROGRESS"))
     llvm::errs()<<"projection closing binding="<<right.binding<<" service="<<cost
                 <<" window="<<window<<" old_slack="<<slack
@@ -192,7 +236,7 @@ auto projectionIngressChoice=[&](size_t i,I advance) {
   }
   const I slack=std::max<I>(0,a.stop-previous-x-y);
   const I window=overlap(b,c);
-  const I gain=std::min(z,window)-std::min(z,slack)-advance;
+  const I gain=fc::schedule::HoldPageTraffic::splitGain(z,window,slack,advance);
   if(std::getenv("FTLPU_GRAPH_PROGRESS"))
     llvm::errs()<<"projection tail binding="<<c.binding<<" service="<<z
                 <<" window="<<window<<" old_slack="<<slack
@@ -205,7 +249,7 @@ auto projectionIngressChoice=[&](size_t i,I advance) {
     const I pairWindow=overlap(a,b);
     const I pairSlack=std::max<I>(0,a.stop-previous-x);
     const I pairAdvance=delta.at(b.stop);
-    const I pairGain=std::min(y,pairWindow)-std::min(y,pairSlack)-pairAdvance;
+    const I pairGain=fc::schedule::HoldPageTraffic::splitGain(y,pairWindow,pairSlack,pairAdvance);
     if(std::getenv("FTLPU_GRAPH_PROGRESS"))
       llvm::errs()<<"projection middle binding="<<b.binding<<" service="<<y
                   <<" window="<<pairWindow<<" old_slack="<<pairSlack

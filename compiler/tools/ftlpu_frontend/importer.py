@@ -130,7 +130,12 @@ class ImportContext(Operators):
             if kind == "l2_norm":
                 attrs = f'axis=-1:i64,epsilon={c["epsilon"]:.9e}:f32,scale={c.get("scale", 1.):.9e}:f32'
                 return self.op(node.name, kind, [self.values[c["x"]]], attrs, **spec)
-            if kind == "rms_norm":
+            if kind in ("rounded_multiply", "rounded_add"):
+                op = kind.removeprefix("rounded_")
+                return self.op(node.name, "vector_alu", [self.values[c[k]] for k in ("x", "y")],
+                               f'kind="{op}",use_immediate=false,immediate=0.0:f32,'
+                               'reduce=false,ftlpu.vector_require_fp32', **spec)
+            if kind in ("rms_norm", "rounded_rms_norm"):
                 return self.norm(node.name, self.values[c["x"]], self.values[c["weight"]],
                                  c["epsilon"], spec)
             # Preserve both rounding boundaries. Physical fusion belongs to Plan.

@@ -38,16 +38,8 @@ auto balanceReturnLeases=[&]() {
       }
     }
   }
-  auto transfer=[&](I rows) -> I {
-    if(rows<=0)return 0;
-    const I bytes=rows*channels*word;
-    return std::max(s.target.external_read_transfer_cycles(bytes),
-                    ftlpu::compiler::plan::projectionTransferLowerBound(s.target,bytes));
-  };
-  auto clock=[&](I width,I rows) {
-    return Traffic{width,transfer(rows),
-                   transfer(rows-fc::plan::projection_transfer::dataRxDepth(ddr)),flight};
-  };
+  auto transfer=[&](I rows) {return stripedPageCycles(rows);};
+  auto clock=[&](I width,I rows) {return stripedPageTraffic(width,rows,flight);};
   // Preserve physical order, which can differ from the original SSA order.
   std::vector<size_t> order(size);
   std::iota(order.begin(),order.end(),0);

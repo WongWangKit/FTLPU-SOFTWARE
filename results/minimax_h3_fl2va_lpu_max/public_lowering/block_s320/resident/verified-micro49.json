@@ -1,0 +1,764 @@
+{
+  "server": "gpu02",
+  "runner": "1c74c05a93d981a2b1e6d2acf9f3240defcab5624d2402bfb1027c152dffefc6",
+  "archive": "b6d743ed12a49ff07eb0d8a09e2a2fc860f06a9a56132f0e5584cd7de8fea908",
+  "simulator_source": "cb1d1f1b07c10477e594844ccef227652c013fe4e1df3d938a5dc6aa86a1c71f",
+  "cases": {
+    "norm": {
+      "width": 1472,
+      "frames": 11,
+      "native_reference": "9763f82ccb620f79b554badd0962953da4a7bf10215c5b3ea6425b3e21886220",
+      "image": "ed564f115aeb178024648f95eb7f1859d393cad29db017980bfef0ad7ca47bbf",
+      "compiler": "80113be6d48d918cfee6e7d9ca23ef4023788c73e2f3c99a98347f33d12c4755",
+      "replay": {
+        "replayed_ops": 335,
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "commands": [
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-plan-to-tensor",
+              "--input",
+              "D:\\ftlpu-test-archive\\h3-block-1229\\term49\\norm\\device\\plan.mlir",
+              "--output",
+              "tensor.mlir",
+              "--kernel-input",
+              "kernel.mlir",
+              "--resident-interface",
+              "D:\\ftlpu-test-archive\\h3-block-1229\\term49\\norm\\device\\inputs.json"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-tensor-to-schedule",
+              "--input",
+              "tensor.mlir",
+              "--output",
+              "paired.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-tensor-to-stream",
+              "--input",
+              "tensor.mlir",
+              "--output",
+              "stream.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "stream.mlir",
+              "--output",
+              "verified.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "stream.mlir",
+              "--output",
+              "replay.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "row-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "placement-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "destination-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "delivery-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "export-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "graph-rejected.mlir"
+            ],
+            "exit": 1
+          }
+        ],
+        "stream": "af45435531fa372971ae55afef9298acfe1715de4274f1fe2e4575fe6d45a15b",
+        "physical_graph": "06e4cd6abc0da59c78633429e54737a03d30a19bcd1ed4b2835ce2c6f61264b1",
+        "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874"
+      },
+      "checked": true,
+      "input_list": "c55d658272ae1f0d282c6a1856988335ffae340202b74d9758e0b48842c75120",
+      "package": "af92f65c799d825acf6b283312a41b8d12981a047793dd7a9a5514a76bdb08df",
+      "wall_seconds": 0.6724,
+      "output": "9763f82ccb620f79b554badd0962953da4a7bf10215c5b3ea6425b3e21886220"
+    },
+    "quarter": {
+      "width": 896,
+      "frames": 6,
+      "native_reference": "942c8d8f36d18302ab7b5d0fb9bba0c3d03b2421ec07b7fa5f1ad999fc5f7db4",
+      "image": "5f53f44918ae64f45dfdb57bfd82f9fc690a15d1573890e763b195a951a71b19",
+      "compiler": "80113be6d48d918cfee6e7d9ca23ef4023788c73e2f3c99a98347f33d12c4755",
+      "replay": {
+        "replayed_ops": 213,
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "commands": [
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-plan-to-tensor",
+              "--input",
+              "D:\\ftlpu-test-archive\\h3-block-1229\\term49\\quarter\\device\\plan.mlir",
+              "--output",
+              "tensor.mlir",
+              "--kernel-input",
+              "kernel.mlir",
+              "--resident-interface",
+              "D:\\ftlpu-test-archive\\h3-block-1229\\term49\\quarter\\device\\inputs.json"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-tensor-to-schedule",
+              "--input",
+              "tensor.mlir",
+              "--output",
+              "paired.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-tensor-to-stream",
+              "--input",
+              "tensor.mlir",
+              "--output",
+              "stream.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "stream.mlir",
+              "--output",
+              "verified.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "stream.mlir",
+              "--output",
+              "replay.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "row-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "placement-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "destination-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "delivery-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "export-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "graph-rejected.mlir"
+            ],
+            "exit": 1
+          }
+        ],
+        "stream": "58ef27594264fb53e93c631f6f2dd8b4c1ce09a3cc64520bd95fb88d57f573a9",
+        "physical_graph": "edbeb1c4b8c95010d52b06767bbbcddf284a51e30e76bdb7ec8d1127c7cafd94",
+        "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874"
+      },
+      "checked": true,
+      "input_list": "c162759329feb10647e99affb1cff462cdac4c4134cd776aec35e1828214b168",
+      "package": "3a26d336f9f336d53c13782ee471988f07911a9b2856a8698d59509ba93afe73",
+      "wall_seconds": 0.3545,
+      "output": "942c8d8f36d18302ab7b5d0fb9bba0c3d03b2421ec07b7fa5f1ad999fc5f7db4"
+    },
+    "narrow": {
+      "width": 2688,
+      "frames": 12,
+      "native_reference": "c034e35fbe6c7c6bccb2d0182497b93321616798e46d97db5db4542ce3895bf2",
+      "image": "d18ccdcce391de908dc58920e716a6814cc25f57f37280f9db2ab54493b2cffd",
+      "compiler": "80113be6d48d918cfee6e7d9ca23ef4023788c73e2f3c99a98347f33d12c4755",
+      "replay": {
+        "replayed_ops": 520,
+        "rejected": [
+          "row",
+          "placement",
+          "destination",
+          "delivery",
+          "export",
+          "graph"
+        ],
+        "commands": [
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-plan-to-tensor",
+              "--input",
+              "D:\\ftlpu-test-archive\\h3-block-1229\\term49\\narrow\\device\\plan.mlir",
+              "--output",
+              "tensor.mlir",
+              "--kernel-input",
+              "kernel.mlir",
+              "--resident-interface",
+              "D:\\ftlpu-test-archive\\h3-block-1229\\term49\\narrow\\device\\inputs.json"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-tensor-to-schedule",
+              "--input",
+              "tensor.mlir",
+              "--output",
+              "paired.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-tensor-to-stream",
+              "--input",
+              "tensor.mlir",
+              "--output",
+              "stream.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "stream.mlir",
+              "--output",
+              "verified.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "stream.mlir",
+              "--output",
+              "replay.mlir"
+            ],
+            "exit": 0
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "row-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "placement-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "destination-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "delivery-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-stream-to-schedule",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "export-rejected.mlir"
+            ],
+            "exit": 1
+          },
+          {
+            "argv": [
+              "D:\\ftlpu-test-archive\\h3-block-1229\\compiler49\\compiler\\ftlpu_opt.exe",
+              "--target-config",
+              "D:\\ftlpu-test-archive\\attn-merge-1226\\FTLPU-CMODEL\\config\\ftlpu-max-fifo32.json",
+              "--sxm-architecture",
+              "fifo",
+              "--mxm-execution",
+              "ws",
+              "--icu-compression",
+              "raw-macro",
+              "--pipeline",
+              "ftlpu-verify-stream",
+              "--input",
+              "mutated.mlir",
+              "--output",
+              "graph-rejected.mlir"
+            ],
+            "exit": 1
+          }
+        ],
+        "stream": "11e0fcc0dedf7f41a9eb02435db4640e61b2b6caf4ac0e4e4511bcebdc337657",
+        "physical_graph": "83767559e4ac58d26aa340f29d90162f06e929351b4011a1a3e3146876147917",
+        "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874"
+      },
+      "checked": true,
+      "input_list": "fdcd4e8f1cf62ecd69911c16f7308cc41d9e38dd41d572c8dbc00ee0b0908a13",
+      "package": "8cf90b736de9f211c2421a6e6fec28b69e14496fca0616a9d62cb2a8e69579f9",
+      "wall_seconds": 0.7976,
+      "output": "c034e35fbe6c7c6bccb2d0182497b93321616798e46d97db5db4542ce3895bf2"
+    }
+  }
+}

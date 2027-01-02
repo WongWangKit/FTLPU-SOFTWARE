@@ -333,6 +333,16 @@ class Operators:
         attrs = f'kind="{kind}",use_immediate=true,immediate=0.0:f32,reduce=false'
         return self.op(node.name, "vector_alu", [x, x], attrs, **spec)
 
+    @register(aten.to.dtype)
+    def narrow_matrix(self, node, spec):
+        x = self.values[node.args[0]]
+        if (node.args[1:] != (torch.bfloat16,) or x["dtype"] != "f32"
+                or len(x["shape"]) != 2 or spec != dict(shape=x["shape"], dtype="bf16")):
+            raise ValueError("unsupported ATen operator for this conversion, expected FP32 to BF16 matrix narrowing")
+        return self.op(node.name, "vector_alu", [x, x],
+                       'kind="cast",use_immediate=true,immediate=0.0:f32,'
+                       'reduce=false,ftlpu.vector_require_fp32', **spec)
+
     @register(aten.silu.default)
     def silu(self, node, spec):
         return self.op(node.name, "swish", [self.values[node.args[0]]], "", **spec)

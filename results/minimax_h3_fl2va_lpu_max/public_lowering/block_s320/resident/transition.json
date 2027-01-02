@@ -1,0 +1,371 @@
+{
+  "attention": {
+    "icu_sha256": "d7e7c0291fd50ee4c29768d7624516abd822afd1eed09c444453c3984c2e0b05",
+    "pipeline_sha256": "0a1ceee914d1265008512945d774699ad218e5bfca3485d70fdfa4f9906f4ed4",
+    "timing": {
+      "input": 6336,
+      "host_input": 6336,
+      "ddr_load": 0,
+      "invocation": 210340,
+      "ready": 216676,
+      "store": 0,
+      "end": 216676,
+      "pure_wait": 52782,
+      "page_wait_with_arithmetic": 0,
+      "holds": 52782,
+      "net": 157558,
+      "mxm_slots": 525568,
+      "vxm_slots": 280120,
+      "mxm_ticks": 145843,
+      "vxm_ticks": 61595,
+      "vxm_busy": 85831,
+      "simultaneous": 57761,
+      "net_idle": 7881,
+      "sxm_ticks": 94381
+    },
+    "trains": {
+      "opening": 1173,
+      "PV": 56,
+      "QK": 56,
+      "closing": 391
+    },
+    "pages": [
+      54,
+      10
+    ],
+    "backend_delay": 87,
+    "heads_with_opening": 5472,
+    "heads_with_closing": 1615,
+    "pure_by_projection": [
+      36195,
+      16587
+    ],
+    "role_changes": 1,
+    "boundary_kind": "between",
+    "simultaneous_opening_closing": 0,
+    "whole": {
+      "begin": 0,
+      "end": 157558,
+      "cycles": 157558,
+      "mxm_slots": 525568,
+      "mxm_util": 0.8339278234047145,
+      "lost_slots": 104664,
+      "active_units": [
+        11715,
+        10925,
+        6623,
+        11783,
+        116512
+      ],
+      "vxm_slots": 280120,
+      "vxm_busy": 85831,
+      "vxm_only": 3834,
+      "both": 57761,
+      "neither": 7881,
+      "neither_but_sxm": 3418,
+      "by_kind": {
+        "opening": 375360,
+        "QK": 17920,
+        "PV": 7168,
+        "closing": 125120
+      }
+    },
+    "stop_gap": {
+      "begin": 101372,
+      "end": 117498,
+      "cycles": 16126,
+      "mxm_slots": 21952,
+      "mxm_util": 0.34031998015626935,
+      "lost_slots": 42552,
+      "active_units": [
+        3697,
+        5142,
+        5687,
+        964,
+        636
+      ],
+      "vxm_slots": 84690,
+      "vxm_busy": 11855,
+      "vxm_only": 2742,
+      "both": 7038,
+      "neither": 955,
+      "neither_but_sxm": 526,
+      "by_kind": {
+        "opening": 4800,
+        "QK": 13440,
+        "PV": 3712,
+        "closing": 0
+      }
+    },
+    "before": {
+      "begin": 0,
+      "end": 103321,
+      "cycles": 103321,
+      "mxm_slots": 380864,
+      "mxm_util": 0.9215551533570135,
+      "lost_slots": 32420,
+      "active_units": [
+        5369,
+        32,
+        0,
+        10848,
+        87072
+      ],
+      "vxm_slots": 141544,
+      "vxm_busy": 66260,
+      "vxm_only": 311,
+      "both": 45059,
+      "neither": 5058,
+      "neither_but_sxm": 2556,
+      "by_kind": {
+        "opening": 375360,
+        "QK": 5120,
+        "PV": 384,
+        "closing": 0
+      }
+    },
+    "transition": {
+      "begin": 103321,
+      "end": 117839,
+      "cycles": 14518,
+      "mxm_slots": 16512,
+      "mxm_util": 0.2843366854938697,
+      "lost_slots": 41560,
+      "active_units": [
+        3693,
+        5138,
+        5687,
+        0,
+        0
+      ],
+      "vxm_slots": 80314,
+      "vxm_busy": 11252,
+      "vxm_only": 2664,
+      "both": 6634,
+      "neither": 1029,
+      "neither_but_sxm": 513,
+      "by_kind": {
+        "opening": 0,
+        "QK": 12800,
+        "PV": 3712,
+        "closing": 0
+      }
+    },
+    "after": {
+      "begin": 117839,
+      "end": 157558,
+      "cycles": 39719,
+      "mxm_slots": 128192,
+      "mxm_util": 0.8068682494524031,
+      "lost_slots": 30684,
+      "active_units": [
+        2653,
+        5755,
+        936,
+        935,
+        29440
+      ],
+      "vxm_slots": 58262,
+      "vxm_busy": 8319,
+      "vxm_only": 859,
+      "both": 6068,
+      "neither": 1794,
+      "neither_but_sxm": 349,
+      "by_kind": {
+        "opening": 0,
+        "QK": 0,
+        "PV": 3072,
+        "closing": 125120
+      }
+    }
+  },
+  "ffn": {
+    "icu_sha256": "326fb9e5bc29f10bf6a33d9095ee6d4da8da444e28e7d1d538e730001dcfc5f2",
+    "pipeline_sha256": "e7b9129bb28ce7592466da387a4d27045b4871813d6a859d0e39e1b2157e8e04",
+    "timing": {
+      "input": 7406,
+      "host_input": 7406,
+      "ddr_load": 0,
+      "invocation": 250427,
+      "ready": 257833,
+      "store": 0,
+      "end": 257833,
+      "pure_wait": 63096,
+      "page_wait_with_arithmetic": 0,
+      "holds": 63096,
+      "net": 187331,
+      "mxm_slots": 734400,
+      "vxm_slots": 117120,
+      "mxm_ticks": 184960,
+      "vxm_ticks": 18322,
+      "vxm_busy": 21719,
+      "simultaneous": 17864,
+      "net_idle": 1913,
+      "sxm_ticks": 0
+    },
+    "trains": {
+      "opening": 1540,
+      "closing": 755
+    },
+    "pages": [
+      69,
+      36
+    ],
+    "backend_delay": 87,
+    "heads_with_opening": 0,
+    "heads_with_closing": 0,
+    "pure_by_projection": [
+      37774,
+      25322
+    ],
+    "role_changes": 17,
+    "boundary_kind": "interleaved",
+    "simultaneous_opening_closing": 0,
+    "whole": {
+      "begin": 0,
+      "end": 187331,
+      "cycles": 187331,
+      "mxm_slots": 734400,
+      "mxm_util": 0.9800833818214818,
+      "lost_slots": 14924,
+      "active_units": [
+        2371,
+        960,
+        1280,
+        0,
+        182720
+      ],
+      "vxm_slots": 117120,
+      "vxm_busy": 21719,
+      "vxm_only": 458,
+      "both": 17864,
+      "neither": 1913,
+      "neither_but_sxm": 0,
+      "by_kind": {
+        "opening": 492800,
+        "QK": 0,
+        "PV": 0,
+        "closing": 241600
+      }
+    },
+    "stop_gap": {
+      "begin": 36745,
+      "end": 38361,
+      "cycles": 1616,
+      "mxm_slots": 6424,
+      "mxm_util": 0.9938118811881188,
+      "lost_slots": 40,
+      "active_units": [
+        10,
+        0,
+        0,
+        0,
+        1606
+      ],
+      "vxm_slots": 4480,
+      "vxm_busy": 798,
+      "vxm_only": 4,
+      "both": 680,
+      "neither": 6,
+      "neither_but_sxm": 0,
+      "by_kind": {
+        "opening": 6424,
+        "QK": 0,
+        "PV": 0,
+        "closing": 0
+      }
+    },
+    "before": {
+      "begin": 0,
+      "end": 38702,
+      "cycles": 38702,
+      "mxm_slots": 152320,
+      "mxm_util": 0.9839284791483645,
+      "lost_slots": 2488,
+      "active_units": [
+        622,
+        0,
+        0,
+        0,
+        38080
+      ],
+      "vxm_slots": 26880,
+      "vxm_busy": 4788,
+      "vxm_only": 24,
+      "both": 4080,
+      "neither": 598,
+      "neither_but_sxm": 0,
+      "by_kind": {
+        "opening": 152320,
+        "QK": 0,
+        "PV": 0,
+        "closing": 0
+      }
+    },
+    "transition": {
+      "begin": 38702,
+      "end": 172818,
+      "cycles": 134116,
+      "mxm_slots": 532480,
+      "mxm_util": 0.9925735930090369,
+      "lost_slots": 3984,
+      "active_units": [
+        996,
+        0,
+        0,
+        0,
+        133120
+      ],
+      "vxm_slots": 71680,
+      "vxm_busy": 12768,
+      "vxm_only": 64,
+      "both": 10880,
+      "neither": 932,
+      "neither_but_sxm": 0,
+      "by_kind": {
+        "opening": 340480,
+        "QK": 0,
+        "PV": 0,
+        "closing": 192000
+      }
+    },
+    "after": {
+      "begin": 172818,
+      "end": 187331,
+      "cycles": 14513,
+      "mxm_slots": 49600,
+      "mxm_util": 0.8544063942672087,
+      "lost_slots": 8452,
+      "active_units": [
+        753,
+        960,
+        1280,
+        0,
+        11520
+      ],
+      "vxm_slots": 18560,
+      "vxm_busy": 4163,
+      "vxm_only": 370,
+      "both": 2904,
+      "neither": 383,
+      "neither_but_sxm": 0,
+      "by_kind": {
+        "opening": 0,
+        "QK": 0,
+        "PV": 0,
+        "closing": 49600
+      }
+    }
+  },
+  "net": 363763,
+  "mxm_slots": 1259968,
+  "lost_slots": {
+    "msa": 29480,
+    "attention": 104664,
+    "res1": 7628,
+    "mlp": 29544,
+    "ffn": 14924,
+    "res2": 8844
+  },
+  "net_budget_at_90": 349991
+}

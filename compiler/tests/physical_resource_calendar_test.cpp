@@ -86,12 +86,93 @@ void memory() {
   w.reserveMemory(limits, 0, 4, 0, 60, 90, 0, 19, true, false, false, true);
   delayed.commit(w, 0);
   check(placed(delayed, read(0, 1, 40), 90) == 128); // delay3 on shared port
+  Calendar separate(Calendar::MemoryPorts::IndependentBanks);
+  separate.commit(write, 0);
+  check(placed(separate, read(0, 1, 0), 50) == 50);
+  check(placed(separate, read(0, 0, 40), 50) == 92);
+  check(placed(separate, read(0, 0, 0), 50) == 92);
+  separate.reset(20);
+  separate.commit(w, 0);
+  check(placed(separate, read(0, 0, 40), 90) == 128);
+  check(placed(separate, read(0, 1, 40), 90) == 90);
+  auto busy = read(0, 1, 40);
+  busy.reserveStream(6, 150, 160);
+  auto sender = region(90, 127);
+  sender.reserveStream(6, 90, 127);
+  separate.commit(sender, 0);
+  check(placed(separate, busy, 90) == 127);
   Calendar paired;
   auto train = region(5, 90);
   train.reserveMemory(limits, 0, 4, 0, 5, 90, 0, 19, true, false, true, false);
   paired.commit(train, 0);
   check(placed(paired, read(0, 0, 40), 90) == 128);
   check(placed(paired, read(0, 1, 40), 90) == 90);
+}
+
+void adjacentRanges() {
+  constexpr auto step = Calendar::rowStep(20, 0, 128);
+  static_assert(step == 4 && Calendar::rowStep(20, 0) == 20 &&
+                Calendar::rowStep(20, 64, 80) == 4 &&
+                Calendar::rowStep(20, 0, 127) == 1);
+  constexpr Region::MemoryTiming geometry{12, 38, 2048, step, false};
+  Calendar c;
+  auto transfer = [&](Cycle first, Cycle last, Cycle when, bool read,
+                      Region::MemoryTiming grid) {
+    auto r = region(when, when + 320);
+    r.reserveMemory(grid, 0, 16, 1, when, when + 320, first, last,
+                    read, !read, false, read);
+    return r;
+  };
+  c.commit(transfer(816, 1135, 0, false, geometry), 0);
+  c.commit(transfer(1136, 1455, 800, false, geometry), 0);
+  auto candidate = transfer(816, 1135, 1500, true, geometry);
+  // A full reverse read fits before the next write. Late issue must
+  // still pay all superlanes and respect both the bank and its refill.
+  check(placed(c, candidate) == 332);
+  check(placed(c, candidate, 442) == 442);
+  check(placed(c, candidate, 443) == 1132);
+  check(placed(c, transfer(817, 1136, 1500, true, geometry)) == 1132);
+  check(placed(c, transfer(-1, 1135, 1500, true, geometry)) == 1132);
+  Region::MemoryTiming old = geometry;
+  old.bucket = 20;
+  auto stale = transfer(816, 1135, 1500, true, old);
+  for (bool commit : {false, true}) {
+    bool rejected = false;
+    try {
+      if (commit) c.commit(stale, 0);
+      else (void)placed(c, stale);
+    } catch (const std::invalid_argument &) { rejected = true; }
+    check(rejected);
+  }
+  c.reset(1132);
+  check(placed(c, stale) == 1132);
+}
+
+void burstHandoffs() {
+  using Ports = Calendar::MemoryPorts;
+  for (Cycle a : {-1, 0, 1, 2}) {
+    for (Cycle b : {-1, 0, 1, 2}) {
+      check(!Calendar::independentQueues(Ports::SharedSlice, 2, a, b));
+      check(!Calendar::independentQueues(Ports::IndependentBanks, 1, a, b));
+      check(Calendar::independentQueues(Ports::IndependentBanks, 2, a, b) ==
+            ((a == 0 && b == 1) || (a == 1 && b == 0)));
+    }
+  }
+  const auto fits = [](Cycle dst, Cycle at, Cycle refill, Cycle flight) {
+    return Calendar::drainedRowHandoff(2048, 320, 640, dst, 8, at, refill, flight);
+  };
+  check(fits(640, 348, 12, 20));
+  check(!fits(640, 347, 12, 20)); // last superlane
+  check(fits(320, 366, 38, 20));
+  check(!fits(320, 365, 38, 20)); // ICU refill
+  check(fits(960, 348, 12, 20));
+  for (Cycle dst : {-1, 321, 639, 641, 959, 1729})
+    check(!fits(dst, 4096, 12, 20));
+  check(fits(1728, 348, 20, 20));
+  check(!Calendar::drainedRowHandoff(100, 20, 0, 0, -1, 42, 2, 2));
+  check(!Calendar::drainedRowHandoff(100, 0, 0, 0, 0, 42, 2, 2));
+  check(!Calendar::drainedRowHandoff(100, 20, 90, 0, 0, 42, 2, 2));
+  check(!Calendar::drainedRowHandoff(100, 20, 20, 0, 43, 42, 2, 2));
 }
 
 void state() {
@@ -119,5 +200,7 @@ void state() {
 int main() {
   streams();
   memory();
+  adjacentRanges();
+  burstHandoffs();
   state();
 }

@@ -7,6 +7,7 @@
 #include "ftlpu/sxm/native_packet.hpp"
 #include <algorithm>
 #include <bit>
+#include <string_view>
 #include <fstream>
 #include <iomanip>
 #include <optional>
@@ -17,14 +18,23 @@
 namespace ftlpu::software::runtime {
 namespace {
 
-std::string csv_field(const std::string& value)
+// Escape field contents directly into the output stream. Do not build a
+// second string for each field, particularly for long instruction details.
+struct CsvField { std::string_view text; };
+CsvField csv_field(std::string_view text) { return {text}; }
+std::ostream& operator<<(std::ostream& out, CsvField field)
 {
-    std::string result = "\"";
-    for (const char ch : value) {
-        if (ch == '"') result += '"';
-        result += ch;
+    out.put('"');
+    auto text = field.text;
+    for (;;) {
+        const auto pos = text.find('"');
+        const auto part = text.substr(0, pos);
+        if (!part.empty()) out.write(part.data(), static_cast<std::streamsize>(part.size()));
+        if (pos == std::string_view::npos) break;
+        out.write("\"\"", 2);
+        text.remove_prefix(pos + 1);
     }
-    return result + '"';
+    return out.put('"');
 }
 
 bool issued(IcuQueueAction action)
@@ -386,7 +396,11 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     native_issues_.clear();
     vxm_log_.str({});
     vxm_log_.clear();
-    last_event_by_resource_.clear();
+    // No slot survives a segment boundary, including appended traces.
+    mem_labels_.clear();
+    native_labels_.reset();
+    slots_.clear();
+    last_event_.clear();
     if (!append) {
         events_.clear();
         sequence_ = 0;
@@ -402,13 +416,23 @@ void RuntimeExecutionTrace::begin_segment(const BinaryProgram& program,
     });
     mxms_per_hemisphere_ = std::max<std::size_t>(
         1, program.hardware.mxms_per_hemisphere);
-    for (const QueueProgram& queue : program.queues)
-        queues_.push_back({queue.kind, queue.index});
+    for (const QueueProgram& queue : program.queues) {
+        queues_.push_back({queue.kind, queue.index, mem_labels_.size()});
+        if (queue.kind == QueueKind::Mem) mem_labels_.emplace_back();
+    }
 }
 
 void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
     std::int64_t endCycle, std::string resource, std::string detail,
     std::size_t issueCount, bool mergeOverlaps, std::string issueData)
+{
+    record_labeled(startCycle, endCycle, resource, detail, issueCount, mergeOverlaps,
+        issueData, MergeKey{resource + '\0' + detail});
+}
+
+void RuntimeExecutionTrace::record_labeled(std::int64_t startCycle, std::int64_t endCycle,
+    const std::string& resource, const std::string& detail, std::size_t issueCount,
+    bool mergeOverlaps, const std::string& issueData, const MergeKey& mergeKey)
 {
     startCycle += cycle_offset_;
     endCycle += cycle_offset_;
@@ -418,13 +442,17 @@ void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
     // One display resource can contain many independently issuing queues.
     // Keep a separate run for each instruction detail so repeated MEM
     // slice/bank issues collapse into actual continuous intervals.
-    const std::string mergeKey = resource + '\0' + detail;
-    const auto previous = last_event_by_resource_.find(mergeKey);
-    if (previous != last_event_by_resource_.end() &&
+    if (mergeKey.slot == unset) {
+        auto [it, inserted] = slots_.try_emplace(mergeKey.name, last_event_.size());
+        if (inserted) last_event_.push_back(unset);
+        mergeKey.slot = it->second;
+    }
+    auto& previous = last_event_[mergeKey.slot];
+    if (previous != unset &&
         (!details_ || issueData.empty() ||
-         details_->bytes(events_[previous->second].sequence) + 1 + issueData.size()
+         details_->bytes(events_[previous].sequence) + 1 + issueData.size()
              <= InstructionDetails::max_field)) {
-        Event& event = events_[previous->second];
+        Event& event = events_[previous];
         if (mergeOverlaps && event.repeat_count == 1 && startCycle <= event.end_cycle) {
             event.end_cycle = std::max(event.end_cycle, endCycle);
             if (details_) details_->append(event.sequence, issueData);
@@ -448,20 +476,90 @@ void RuntimeExecutionTrace::record_interval(std::int64_t startCycle,
         }
     }
     if (details_) details_->append(sequence_, issueData);
-    last_event_by_resource_[mergeKey] = events_.size();
-    events_.push_back(Event {startCycle, endCycle, std::move(resource),
-        std::move(detail), issueCount, 1, 0, 1, 0, sequence_++});
+    previous = events_.size();
+    events_.push_back(Event {startCycle, endCycle, resource,
+        detail, issueCount, 1, 0, 1, 0, sequence_++});
 }
+
+// Reuse frequent labels and their exact merge keys. A hit must never skip
+// sampling a cycle, collecting parameters, or reporting a native launch.
+struct RuntimeExecutionTrace::NativeLabels {
+    struct Label {
+        std::string resource, detail;
+        MergeKey key;
+
+        Label() = default;
+        Label(std::string name, std::string value)
+            : resource(std::move(name)), detail(std::move(value)), key{resource + '\0' + detail} {}
+    };
+    struct Launch {
+        std::optional<std::pair<std::uint64_t,bool>> state;
+        NativeIssue event;
+        Label label;
+    };
+    struct Unit {
+        std::string prefix;
+        Label busy, weight, result;
+        std::vector<Label> mac;
+        Launch compute, load, parameter, dequant;
+    };
+    using Page = std::tuple<decltype(BinaryWeightPageUse::binding_index),
+        decltype(BinaryWeightPageUse::page_index), decltype(BinaryWeightPageUse::bank),
+        decltype(BinaryWeightPageUse::ready_cycle)>;
+    std::optional<Page> page;
+    Label page_wait;
+    Label sampled;
+    Label hold{"ICU.ComputeHold","evidence=observed"};
+    Label frozen{"ICU.ComputeFrozen","evidence=observed"};
+    Label vxm_busy{"VXM.CommandBusy","native command port unavailable after tick"};
+    std::array<Unit, hw::kMxmCount> units;
+    std::array<Label, hw::kVxmAluCount> lanes;
+    std::array<std::array<Label,VxmSlice::kTileCount+1>,4> tiles;
+    std::size_t per_side;
+
+    explicit NativeLabels(std::size_t side) : per_side(side) {
+        const rtl::Config geometry;
+        sampled = Label("Trace.Sampled", "mxms_per_side=" + std::to_string(side)
+            + " rows=" + std::to_string(geometry.rows)
+            + " columns=" + std::to_string(geometry.columns)
+            + " terms=" + std::to_string(geometry.terms)
+            + " outputs=" + std::to_string(geometry.outputs)
+            + " vxm_tiles=" + std::to_string(VxmSlice::kTileCount));
+        for (std::size_t i=0; i<units.size(); ++i) {
+            auto& unit = units[i];
+            unit.prefix = std::string(i < hw::kMxmsPerHemisphere ? "MXM.E" : "MXM.W")
+                + std::to_string(i % hw::kMxmsPerHemisphere) + ".";
+            unit.busy = Label(unit.prefix + "Busy", "evidence=observed");
+            unit.weight = Label(unit.prefix + "WeightIngress", "evidence=observed");
+            unit.result = Label(unit.prefix + "Result", "evidence=observed");
+        }
+        for (std::size_t i=0; i<lanes.size(); ++i)
+            lanes[i] = Label("VXM.C"+std::to_string(i), "native arithmetic SL0");
+    }
+};
 
 void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t cycle)
 {
     // Read post-edge SL0, once per launch. Other rows are propagation of
     // the same instruction. Native expert programs bypass program.queues.
+    // Reuse the destination strings on consecutive pulses. Keep the
+    // public vector limited to launches on this edge, even on a hold or
+    // early return. Keep no references to mutable label cache entries.
+    struct LaunchFrame {
+        std::vector<NativeIssue>& issues;
+        std::size_t count{};
+        void append(const NativeIssue& issue) {
+            if (count == issues.size()) issues.push_back(issue);
+            else issues[count] = issue;
+            ++count;
+        }
+        ~LaunchFrame() { issues.resize(count); }
+    } frame{native_issues_};
     const auto emit = [&](std::string resource, std::string stage,
                           std::string opcode, std::string detail, std::string fields = {}) {
         record_interval(cycle, cycle + 1, resource,
             opcode + " stage=" + stage + " " + detail, 1, true, std::move(fields));
-        native_issues_.push_back({std::move(resource), std::move(stage),
+        frame.append({std::move(resource), std::move(stage),
             std::move(opcode), std::move(detail)});
     };
     // Keep occupancy separate from launch counts. A program may have no
@@ -469,18 +567,19 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     const rtl::Config geometry;
     const auto perSide = system.hardware_configuration().mxms_per_hemisphere;
     const bool capture = in_window(cycle);
+    if (!native_labels_ || native_labels_->per_side != perSide)
+        native_labels_ = std::make_shared<NativeLabels>(perSide);
+    auto& labels = *native_labels_;
+    const auto one = [&](const NativeLabels::Label& label, const std::string& fields = {}) {
+        record_labeled(cycle, cycle+1, label.resource, label.detail, 1, true, fields, label.key);
+    };
     const auto observe = [&](std::string resource, std::string detail) {
         record_interval(cycle, cycle + 1, std::move(resource), std::move(detail));
     };
     if (capture) {
-        observe("Trace.Sampled", "mxms_per_side=" + std::to_string(perSide)
-            + " rows=" + std::to_string(geometry.rows)
-            + " columns=" + std::to_string(geometry.columns)
-            + " terms=" + std::to_string(geometry.terms)
-            + " outputs=" + std::to_string(geometry.outputs)
-            + " vxm_tiles=" + std::to_string(VxmSlice::kTileCount));
+        one(labels.sampled);
         if (!system.icu().compute_enabled() && !system.icu().program_loading())
-            observe("ICU.ComputeHold", "evidence=observed");
+            one(labels.hold);
         const auto& dispatch = system.expert_tasks();
         const auto& weights = system.expert_weights();
         if (!dispatch.idle()) {
@@ -499,7 +598,7 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
 #ifdef FTLPU_EXPERIMENTAL_PAGE_HOLD
     // A held latch retains its valid bit but produces no new edge.
     if (system.compute_frozen()) {
-        if (capture) observe("ICU.ComputeFrozen", "evidence=observed");
+        if (capture) one(labels.frozen);
         return;
     }
 #endif
@@ -507,29 +606,42 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
         const auto local = i % hw::kMxmsPerHemisphere;
         if (local >= perSide) continue;
         const auto& core = system.mxm_unit(i).core();
+        // Older cores need the full scan. Instruction details also
+        // consult the backend program independently of visible pulses.
+        if (!details_ && [](const auto& unit) {
+                if constexpr (requires { unit.quiet(); }) return unit.quiet();
+                return false;
+            }(core)) continue;
         const auto& out = core.output();
-        const auto name = std::string(i < hw::kMxmsPerHemisphere ? "MXM.E" : "MXM.W")
-            + std::to_string(local) + ".";
+        auto& unit = labels.units[i];
+        const auto& name = unit.prefix;
         // Each post-edge row pulse enters column zero on the next edge
         // and propagates one column per cycle (native_core.hpp). Preserve
         // overlapping waves so the analyzer can sum active supercells.
         const auto rows = std::ranges::count_if(out.compute, [](const auto& c) { return bool(c); });
-        if (rows)
-            record_interval(cycle + 1, cycle + 1 + geometry.columns, name + "MAC",
-                "evidence=derived active_rows=" + std::to_string(rows), 1, false);
+        if (rows) {
+            const auto count = static_cast<std::size_t>(rows);
+            if (unit.mac.size() <= count) unit.mac.resize(count+1);
+            auto& label = unit.mac[count];
+            if (label.key.name.empty())
+                label = NativeLabels::Label(name + "MAC", "evidence=derived active_rows=" + std::to_string(rows));
+            record_labeled(cycle+1, cycle+1+geometry.columns, label.resource, label.detail,
+                           1, false, {}, label.key);
+        }
         if (capture && !core.idle()) {
-            observe(name + "Busy", "evidence=observed");
+            one(unit.busy);
             if (std::ranges::any_of(out.weight_consume, [](const auto& streams) {
                     return std::ranges::any_of(streams, [](auto mask) { return mask != 0; });
                 }))
-                observe(name + "WeightIngress", "evidence=observed");
+                one(unit.weight);
             if (std::ranges::any_of(out.result, [](const auto& r) { return bool(r.values); }))
-                observe(name + "Result", "evidence=observed");
+                one(unit.result);
         }
         // SL0 shows the commands entering the four row pipelines on this edge.
         // The backend is not exposed on the core output. Mark its decoded
         // program events separately, never as observed queue pops.
-        const auto launch = [&](const char* queue, const char* opcode, const auto& command,
+        const auto launch = [&](NativeLabels::Launch& last, const char* queue,
+                                const char* opcode, const auto& command,
                                 const char* port, bool buffer) {
             std::string fields;
             if (details_ && capture) {
@@ -552,17 +664,26 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
                 }
                 fields = os.str();
             }
-            emit(name + queue, "launch", opcode, "evidence=observed sl=0 word="
-                + std::to_string(command.encode()) + " " + port + "=" + std::to_string(buffer), std::move(fields));
+            const auto word = command.encode();
+            const auto state = std::pair<std::uint64_t,bool>{word,buffer};
+            if (!last.state || *last.state != state) {
+                last.event = {name + queue, "launch", opcode, "evidence=observed sl=0 word="
+                    + std::to_string(word) + " " + port + "=" + std::to_string(buffer)};
+                last.label = NativeLabels::Label(last.event.resource,
+                    last.event.opcode + " stage=launch " + last.event.detail);
+                last.state = state;
+            }
+            one(last.label, fields);
+            frame.append(last.event);
         };
         if (const auto& c = out.compute.front(); c)
-            launch("Compute", "NMX2_COMPUTE", *c, "buffer", c->weight_buffer);
+            launch(unit.compute, "Compute", "NMX2_COMPUTE", *c, "buffer", c->weight_buffer);
         if (const auto& c = out.load.front(); c)
-            launch("Load", "NMX2_LOAD", *c, "buffer", c->weight_buffer);
+            launch(unit.load, "Load", "NMX2_LOAD", *c, "buffer", c->weight_buffer);
         if (const auto& c = out.parameter.front(); c)
-            launch("Parameter", "NMX2_PARAMETER", *c, "parameter_buffer", c->parameter_buffer);
+            launch(unit.parameter, "Parameter", "NMX2_PARAMETER", *c, "parameter_buffer", c->parameter_buffer);
         if (const auto& c = out.dequant.front(); c)
-            launch("Dequant", "NMX2_DEQUANT", *c, "parameter_buffer", c->parameter_buffer);
+            launch(unit.dequant, "Dequant", "NMX2_DEQUANT", *c, "parameter_buffer", c->parameter_buffer);
         if (details_ && capture && system.icu().compute_enabled()) {
             auto fields = details_->backend(system, unsigned(i));
             if (fields != "params=unmatched")
@@ -574,7 +695,10 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     const auto& vxm = system.vxm_unit();
     if (capture && vxm.topk().active()) {
         observe("VXM.TopKActive", "evidence=observed");
-    } else if (capture) {
+    } else if (capture && ![](const auto& slice) {
+            if constexpr (requires { slice.tile_trace_quiet(); }) return slice.tile_trace_quiet();
+            return false;
+        }(vxm)) {
         unsigned busy = 0, waiting = 0, consumed = 0, results = 0;
         for (std::size_t t = 0; t < VxmSlice::kTileCount; ++t) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
@@ -596,13 +720,17 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
                         break;
                     }
         }
-        const auto tiles = [&](const char* resource, unsigned count) {
-            if (count) observe(resource, "evidence=observed tiles=" + std::to_string(count));
+        const auto tiles = [&](unsigned kind, const char* resource, unsigned count) {
+            if (!count) return;
+            auto& label = labels.tiles[kind][count];
+            if (label.key.name.empty())
+                label = NativeLabels::Label(resource, "evidence=observed tiles=" + std::to_string(count));
+            one(label);
         };
-        tiles("VXM.TileBusy", busy);
-        tiles("VXM.InputWait", waiting);
-        tiles("VXM.Input", consumed);
-        tiles("VXM.Result", results);
+        tiles(0, "VXM.TileBusy", busy);
+        tiles(1, "VXM.InputWait", waiting);
+        tiles(2, "VXM.Input", consumed);
+        tiles(3, "VXM.Result", results);
     }
 
     // VxmSlice logs the accepted tile inputs after controller handshaking.
@@ -679,12 +807,13 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
     std::uint64_t physicalCycle, bool programIssueEnabled,
     const BinaryWeightPageUse* waitingPage)
 {
-    native_issues_.clear();
     // Include MAC waves that enter the window from earlier row pulses.
     const auto global = cycle_offset_ + static_cast<std::int64_t>(physicalCycle);
     if (global >= window_begin_ - static_cast<std::int64_t>(rtl::Config{}.columns)
         && global <= window_end_)
         sample_native(system, physicalCycle);
+    else
+        native_issues_.clear();
     if (details_ && system.icu().compute_enabled()) ++details_->enabled_edges;
     // Long SXM and legacy VXM intervals may start before the window.
     if (cycle_offset_ + static_cast<std::int64_t>(physicalCycle) >= window_end_) return;
@@ -701,28 +830,41 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
         && !system.compute_frozen()
 #endif
     ) {
-        if (!system.vxm_unit().command_ready())
-            record("VXM.CommandBusy", "native command port unavailable after tick");
+        const auto active = [&](const NativeLabels::Label& label) {
+            record_labeled(physicalCycle, physicalCycle+1, label.resource, label.detail,
+                           1, true, {}, label.key);
+        };
+        // A pre-window sample may not yet have initialized the cache.
+        if (!native_labels_)
+            native_labels_ = std::make_shared<NativeLabels>(
+                system.hardware_configuration().mxms_per_hemisphere);
+        if (!system.vxm_unit().command_ready()) active(native_labels_->vxm_busy);
         const auto arithmetic = arithmetic_mask(system);
         for (unsigned stage = 0; stage < hw::kVxmAluCount; ++stage)
             if (arithmetic & (1u << stage))
-                record("VXM.C" + std::to_string(stage), "native arithmetic SL0");
+                active(native_labels_->lanes[stage]);
     }
     const auto recordEventWait = [&](const auto& queue,
-                                     std::string location) {
+                                     const char* kind, std::size_t index) {
         const auto action = queue.last_trace().action;
-        if (details_ && in_window(physicalCycle)) {
+        if (action != IcuQueueAction::EventWait &&
+            !(details_ && in_window(physicalCycle) &&
+              (action == IcuQueueAction::SyncWait || action == IcuQueueAction::SynchronizedWait ||
+               action == IcuQueueAction::SynchronizedDelay || action == IcuQueueAction::SyncRelease ||
+               action == IcuQueueAction::EventRelease || action == IcuQueueAction::Notify ||
+               action == IcuQueueAction::Nop))) return false;
+        std::string location = std::string("queue=") + kind + " index=" + std::to_string(index);
+        if (action != IcuQueueAction::EventWait) {
             // Wait samples are state, not repeated instruction launches.
             if (action == IcuQueueAction::SyncWait || action == IcuQueueAction::SynchronizedWait
                 || action == IcuQueueAction::SynchronizedDelay) {
                 record("ICU.ControlWait", with_issue_pc(location + " action=" + icu_action_name(action), queue));
-            } else if (action == IcuQueueAction::SyncRelease || action == IcuQueueAction::EventRelease
-                       || action == IcuQueueAction::Notify || action == IcuQueueAction::Nop) {
+            } else {
                 record("ICU.Control", with_issue_pc(std::string(icu_action_name(action)) + " " + location, queue),
                        1, details_->queue_fields(queue));
             }
+            return false;
         }
-        if (action != IcuQueueAction::EventWait) return false;
         if (queue.last_trace().issue_pc.has_value())
             location += " pc="
                 + std::to_string(*queue.last_trace().issue_pc);
@@ -748,14 +890,28 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             record("ICU.ImemLoadWait", "wait=instruction_image_load_or_prime");
             return;
         }
-        std::ostringstream detail;
-        detail << "wait=page_ready";
-        if (waitingPage != nullptr)
-            detail << " binding=" << waitingPage->binding_index
-                   << " page=" << waitingPage->page_index
-                   << " bank=" << waitingPage->bank
-                   << " consumer_cycle=" << waitingPage->ready_cycle;
-        record("ICU.PageReadyWait", detail.str());
+        if (!native_labels_)
+            native_labels_ = std::make_shared<NativeLabels>(
+                system.hardware_configuration().mxms_per_hemisphere);
+        auto& labels = *native_labels_;
+        std::optional<NativeLabels::Page> page;
+        if (waitingPage)
+            page.emplace(waitingPage->binding_index, waitingPage->page_index,
+                         waitingPage->bank, waitingPage->ready_cycle);
+        if (labels.page_wait.key.name.empty() || labels.page != page) {
+            std::ostringstream detail;
+            detail << "wait=page_ready";
+            if (waitingPage)
+                detail << " binding=" << waitingPage->binding_index
+                       << " page=" << waitingPage->page_index
+                       << " bank=" << waitingPage->bank
+                       << " consumer_cycle=" << waitingPage->ready_cycle;
+            labels.page_wait = NativeLabels::Label("ICU.PageReadyWait", detail.str());
+            labels.page = page;
+        }
+        const auto& wait = labels.page_wait;
+        record_labeled(physicalCycle, physicalCycle + 1, wait.resource, wait.detail,
+                       1, true, {}, wait.key);
     }
 
     const bool capturing = in_window(physicalCycle);
@@ -775,15 +931,30 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             switch (ref.kind) {
             case QueueKind::Mem: {
                 const auto& queue = icu.mem_iq(ref.index);
-                if (recordEventWait(queue,
-                        "queue=mem index=" + std::to_string(ref.index)))
+                if (recordEventWait(queue, "mem", ref.index))
                     break;
                 const auto* instruction = last_issued(queue);
                 if (instruction == nullptr) break;
-                auto [resource, detail] = describe_mem(ref.index,
-                    *instruction, queue.last_trace().action);
-                record(std::move(resource), with_issue_pc(std::move(detail), queue), 1,
-                    details_ ? details_->memory(queue, ref.index, *instruction) : std::string{});
+                auto& label = mem_labels_[ref.label];
+                const auto& trace = queue.last_trace();
+                const bool sync = trace.action == IcuQueueAction::SynchronizedIssue;
+                if (label.key.name.empty() || label.pc != trace.issue_pc ||
+                    label.opcode != unsigned(instruction->opcode) ||
+                    label.tap != instruction->preserve_stream || label.synchronized != sync ||
+                    label.stream != instruction->stream || label.map_stream != instruction->map_stream) {
+                    auto [resource, detail] = describe_mem(ref.index, *instruction, trace.action);
+                    label.resource = std::move(resource);
+                    label.detail = with_issue_pc(std::move(detail), queue);
+                    label.key = MergeKey{label.resource + '\0' + label.detail};
+                    label.pc = trace.issue_pc;
+                    label.opcode = unsigned(instruction->opcode);
+                    label.tap = instruction->preserve_stream;
+                    label.synchronized = sync;
+                    label.stream = instruction->stream;
+                    label.map_stream = instruction->map_stream;
+                }
+                record_labeled(physicalCycle, physicalCycle + 1, label.resource, label.detail, 1, true,
+                    details_ ? details_->memory(queue, ref.index, *instruction) : std::string{}, label.key);
                 break;
             }
             case QueueKind::MxmLoad:
@@ -792,8 +963,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             throw std::logic_error("MXM trace requires a native image");
             case QueueKind::Vxm: {
                 const auto& queue = icu.vxm_iq(ref.index);
-                if (recordEventWait(queue,
-                        "queue=vxm index=" + std::to_string(ref.index)))
+                if (recordEventWait(queue, "vxm", ref.index))
                     break;
                 const auto* packet = last_issued(queue);
                 if (packet == nullptr) break;
@@ -810,9 +980,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
                 const auto recordSxm = [&](const auto& queue,
                                            const char* queueName,
                                            const char* unitName) {
-                    if (recordEventWait(queue,
-                            std::string("queue=") + queueName
-                                + " index=" + std::to_string(ref.index)))
+                    if (recordEventWait(queue, queueName, ref.index))
                         return;
                     const auto* issued = last_issued(queue);
                     if (issued == nullptr) return;
@@ -857,7 +1025,7 @@ void RuntimeExecutionTrace::sample(TspSliceSystem& system,
             }
             case QueueKind::Routing: {
                 const auto& queue=icu.routing_iq();
-                if(recordEventWait(queue,"queue=routing index=0"))break;
+                if(recordEventWait(queue, "routing", 0))break;
                 if(const auto* instruction=last_issued(queue))
                     record("RCU.Command",with_issue_pc(std::string(routing_opcode_name(instruction->opcode))+" descriptor="+std::to_string(instruction->descriptor)+" instance="+std::to_string(instruction->completion),queue),
                         1, details_ ? details_->queue_fields(queue) : std::string{});
@@ -996,12 +1164,13 @@ void RuntimeExecutionTrace::write_csv(
     std::vector<Event> compacted;
     compacted.reserve(events.size());
     std::unordered_map<std::string, std::size_t> lastPattern;
+    std::string key;
     for (Event& event : events) {
         const std::int64_t duration = event.end_cycle - event.start_cycle;
-        const std::string key = event.resource + '\0' + event.detail + '\0'
-            + std::to_string(duration) + ':'
-            + std::to_string(event.repeat_count) + ':'
-            + std::to_string(event.repeat_interval);
+        key.assign(event.resource).append(1, '\0').append(event.detail).append(1, '\0')
+            .append(std::to_string(duration)).append(1, ':')
+            .append(std::to_string(event.repeat_count)).append(1, ':')
+            .append(std::to_string(event.repeat_interval));
         const auto previous = lastPattern.find(key);
         if (previous != lastPattern.end()) {
             Event& pattern = compacted[previous->second];

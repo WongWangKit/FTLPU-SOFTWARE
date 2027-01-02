@@ -332,6 +332,8 @@ void pipelineResidentHeads() {
     return done;
   };
   std::vector<std::map<I,I>> reservations(1);
+  V receivePenalty{0};
+  I receiveEpochs=0;
   std::vector<std::map<I,CaptureRoute>> windowRoutes(1);
   std::vector<std::set<I>> alternateWeights(1);
   std::vector<std::pair<I,V>> groupOrders;
@@ -482,7 +484,7 @@ void pipelineResidentHeads() {
       I finish=pack(0,left,left,fillPrefix?prefix:Calendar{},&order,true);
       if(finish<=left)return;
       groupOrders.emplace_back(plan,times());
-      if(compete && finish<done) {
+      if(compete && finish+receivePenalty[plan]<done+receivePenalty[selectedEpoch]) {
         done=finish;best=groupOrders.back().second;selectedEpoch=plan;
       }
     };
@@ -571,7 +573,7 @@ void pipelineResidentHeads() {
   // Score each cut with a whole prefix, including its exact reservation
   // set. Nothing in the suffix may own an early train. Once the prefix
   // drains, shifting its rendezvous translates the entire suffix and
-  // its page calendar equally. The earliest legal drain dominates.
+  // its page calendar equally. Pinned work still pays earlier page stalls.
   const I jobCount=jobs.size();
   V earliest(jobCount,right),winner(jobCount,-1);
   for(I c=0;c<I(groupOrders.size());++c) {
@@ -579,7 +581,9 @@ void pipelineResidentHeads() {
     const auto &holds=reservations[plan];
     I retired=left;
     for(I i=0;i<jobCount;++i) {
-      if(i>0 && (holds.empty() || holds.rbegin()->first<i) && retired<earliest[i]) {
+      if(i>0 && (holds.empty() || holds.rbegin()->first<i) &&
+         (winner[i]<0 || retired+receivePenalty[plan] <
+             earliest[i]+receivePenalty[groupOrders[winner[i]].first]) && retired<right) {
         earliest[i]=retired;winner[i]=c;
       }
       retired=std::max(retired,placement[i]+jobs[i].end-jobs[i].at);
@@ -690,8 +694,8 @@ void pipelineResidentHeads() {
       onlyFifo &= j.unit==4;
       if((!onlyFifo && j.unit!=5) || winner[i]<0)continue;
       const I begin=earliest[i]+guard+stop-right;
-      if(begin>=done || begin+next-stop>=best)continue;
       const auto &[plan,prefixTimes]=groupOrders[winner[i]];
+      if(begin>=done || begin+next-stop+receivePenalty[plan]>=best+receivePenalty[pageEpoch])continue;
       for(I k=0;k<i;++k)jobs[k].placed=prefixTimes[k];
       auto placeTail=[&](bool holes,const V *order) {
         auto busy=onlyFifo?fifoEpoch:epoch;
@@ -700,7 +704,7 @@ void pipelineResidentHeads() {
         const I finish=pack(i,begin+guard,retired+guard,std::move(busy),order,holes);
         if(finish<=0)return;
         const I retire=std::max(finish+guard,retired);
-        if(retire<best) {
+        if(retire+receivePenalty[plan]<best+receivePenalty[pageEpoch] && retire<next) {
           best=retire;cut=i;pageAt=begin;pageEnd=retire;
           choice=times();pageEpoch=plan;captureOnly=onlyFifo;
         }
@@ -837,6 +841,12 @@ void pipelineResidentHeads() {
   } else if(pageEnd)physicalPlacements.push_back(J{{"node",last+1},
       {"role",captureOnly?"capture_during_first_k":"first_k_during_attention"},
       {"first_node",jobs[cut].id},{"start",pageAt},{"end",pageAt+next-stop},{"tail_end",pageEnd}});
+  if(receiveEpochs && receivePenalty.size()>1)
+    physicalPlacements.push_back(J{{"node",first},{"role","page_prefix_choice"},
+        {"start",0},{"end",priorStop},{"epochs",receiveEpochs},
+        {"candidates",I(receivePenalty.size()-1)},{"admitted",I(reservations[pageEpoch].size())},
+        {"selected_penalty",receivePenalty[pageEpoch]},
+        {"maximum_penalty",*std::max_element(receivePenalty.begin(),receivePenalty.end())}});
   physicalPlacements.push_back(J{{"node",first},{"role","resident_head_pipeline"},
       {"start",left},{"end",!outputAdvance.empty()?outputAdvance.rbegin()->first-outputAdvance.rbegin()->second:(pageEnd?pageEnd:done)},{"saved",saved},{"first_product",root}});
   s.cursor-=saved;

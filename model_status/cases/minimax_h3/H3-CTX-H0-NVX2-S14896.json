@@ -1,0 +1,58 @@
+{
+  "sheet": "H3",
+  "order": 10091,
+  "tracking": {
+    "owner": "Codex",
+    "stage": "数值验证",
+    "updated": "2026-12-29",
+    "blocker": "与原生参考逐位一致，PyTorch W8 原阈值未通过。",
+    "next_action": "区分 BF16 舍入与 Softmax 近似函数的贡献。该输入与设备投影输出有差异，不能替代投影串接。",
+    "reviewer": "",
+    "software": "单头固定输入。实跑编译器 bfb705c701ac，与 ba68852 版本对应模板逐字核对。",
+    "cmodel": "MAX FIFO32，目标摘要 38ee0d2d6929，实跑 runner a7ac403d678a。",
+    "evidence": "docs/long-row-results.md",
+    "icu": "out/row-evidence/h3-ctx-h0-nvx2-s14896/task0/runtime_icu_programs/index.csv",
+    "command": "python -B \"$LAB/rebind.py\" bind 0 1 2 3 --batch recheck50 --compiler \"$COMPILER\" --program \"$ROWS\"",
+    "mac": "5.52036% / 5.97264%"
+  },
+  "data": {
+    "id": "H3-CTX-H0-NVX2-S14896",
+    "model": "MiniMax H3",
+    "scope": "第 0 层第 0 头 · 全长 QK、Softmax 和 PV · 不含投影",
+    "shape": "PyTorch Q、K、V 各 BF16 [14896,128] → BF16 [14896,128]，无持久状态",
+    "target": "LPU-MAX · NVX2 · PAGE_HOLD · 分 Bank DDR · DMA FIFO 32 · 4 MXM · 16 VXM",
+    "precision": "BF16 Q/K/V。FP32 点积与全键归约，BF16 概率，FP32 累加后 BF16 输出。",
+    "result": "1,906,688 项输出相对原生参考 0 位差。4 次调用，旧版 12 次。含外存 5,498,871→2,512,189 拍，减少 54.31%。净窗口 4,784,936→2,321,949 拍。",
+    "error": 0.000173380156331871,
+    "cosine": null,
+    "container_kib": null,
+    "host_ops": 0,
+    "progress": "查询按 3840、3840、3840、3376 行切分，每次遍历完整键轴。输入为冻结的框架投影结果。",
+    "todo": "区分 BF16 舍入与 Softmax 近似函数的贡献。该输入与设备投影输出有差异，不能替代投影串接。",
+    "review": "原生运算顺序逐位一致。PyTorch W8 最大绝对差 0.00390625，相对 L2 0.0001733802，原逐项阈值外 386 项。逐项 atol=2e-5、rtol=0.008，相对 L2 上限 0.001。",
+    "cycles": 2512189,
+    "total_window": 2512189,
+    "net_window": 2321949,
+    "timing": "按设备时钟串接 4 次启动、4 次调用。含外存 [0,2512189)，调用外装载与交接 136717，纯等页 0，末次就绪前回传 53523。净窗口 2321949 拍，最终诊断回读另计 19631 拍。",
+    "mxm": "9.78095% / 10.58232%",
+    "vxm": "14.21317% / 15.37767%",
+    "detail": "4 颗 MXM 同拍 Compute 128640 拍，MXM 与 VXM 共同算术 152798 拍。逻辑 MAC 56,804,048,896，有效利用率 5.52036% / 5.97264%。不计主机文件交接耗时。",
+    "pipeline": "前 3840 行 · 实际流水",
+    "segments": "实际 ICU 首段索引",
+    "step2": "实际结果和限制",
+    "step3": "行程序复现",
+    "trace_scope": "实测设备周期按数据依赖顺序串接，未把多进程加速计入设备性能。流水预览为前 3840 行。全输出 SHA256 bc08c9051f5100da3731811dd023e7eafe2b216ec0201e1628c700a435ae7b98。",
+    "idle": null
+  },
+  "meta": {
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/out/row-evidence/h3-ctx-h0-nvx2-s14896/pipeline.html"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/docs/long-row-results.md"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/docs/long-row-program.md"
+    }
+  }
+}

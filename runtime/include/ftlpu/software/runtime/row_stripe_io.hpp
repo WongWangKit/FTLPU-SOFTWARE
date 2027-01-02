@@ -3,6 +3,8 @@
 // Host I/O for a stateless, row-independent BF16 matrix executable. The
 // compiler has already chosen its input bindings, including padding. The
 // runtime returns the logical output after resolving the physical pieces.
+#include "row_view.hpp"
+#include "row_slots.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
@@ -135,10 +137,10 @@ struct Matrix {
         require(b.argument == 0 && n <= plan.rows &&
                 src.size() == byte_count(n, plan.width), "bad stripe data");
         Bytes result(b.bytes(), 0);
-        const Size bytes = byte_count(1, std::min(b.cols, plan.width - b.offset));
-        for (Size row = 0; row < n; ++row)
-            std::memcpy(result.data() + row * b.cols * 2,
-                        src.data() + (row * plan.width + b.offset) * 2, bytes);
+        require(b.offset < plan.width, "stripe starts after last column");
+        using I = RowView::I;
+        copyRows(src, {I(b.offset), I(plan.width)}, result, {0, I(b.cols)}, I(n),
+                 I(std::min(b.cols, plan.width - b.offset)), 2);
         return result;
     }
 };
@@ -207,13 +209,15 @@ inline void join(const Matrix& m, const fs::path& root, const fs::path& destinat
     for (Size i = 0; i < m.count(); ++i)
         require(fs::file_size(path(i)) == full, "output size mismatch at stripe " + std::to_string(i));
     auto out = create(destination);
+    RowCollector collector(m.tokens, byte_count(1, m.plan.width), out);
     Bytes data(full);
     for (Size i = 0; i < m.count(); ++i) {
         std::ifstream in(path(i), std::ios::binary);
         in.exceptions(std::ios::failbit | std::ios::badbit);
         in.read(data.data(), data.size());
-        out.write(data.data(), byte_count(m.live(i), m.plan.width));
+        collector.append(i*m.plan.rows, m.live(i), m.plan.rows, data);
     }
+    collector.finish();
     out.close();
 }
 

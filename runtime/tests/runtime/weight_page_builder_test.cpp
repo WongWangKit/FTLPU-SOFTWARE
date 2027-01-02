@@ -551,8 +551,8 @@ void test_planar_transport(bool includeKernel = true)
                     require(image.data[segment.byte_offset + row * width + lane]
                         == system->read_mem_sram_lane_byte(
                             static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                            segment.slice, b.bank, lane / 8,
-                            segment.base_row + row, lane % 8),
+                            segment.slice, b.bank, lane / ftlpu::hw::kLanesPerTile,
+                            segment.base_row + row, lane % ftlpu::hw::kLanesPerTile),
                         "planar C2C packing differs from native upload");
         if (!kernel)
             require(unpack_binding_image(b, image, p.hardware) == bytes,
@@ -852,10 +852,58 @@ void test_distributed_activation_target_width()
                             + row * program.hardware.bytes_per_word + lane]
                     == system->read_mem_sram_lane_byte(
                         static_cast<ftlpu::Hemisphere>(segment.hemisphere),
-                        segment.slice, activation.bank, lane / 8,
-                        segment.base_row + row, lane % 8),
+                        segment.slice, activation.bank, lane / ftlpu::hw::kLanesPerTile,
+                        segment.base_row + row, lane % ftlpu::hw::kLanesPerTile),
                     "native activation C2C image differs from direct upload");
   }
+}
+
+void test_planar_tail_spans()
+{
+    const ExecutableHardwareConfig hw;
+    const std::size_t width = hw.bytes_per_word;
+    for (const auto bytes : {2u, 4u}) {
+        for (bool scalar : {false, true}) {
+            BinaryBinding b;
+            b.access = BindingAccess::Input;
+            b.element_type = bytes == 2 ? BindingElementType::BF16 : BindingElementType::F32;
+            b.layout = scalar ? (bytes == 2 ? BindingLayout::Fp16ScalarBroadcastPlanar
+                                           : BindingLayout::Fp32ScalarBroadcastPlanar)
+                              : (bytes == 2 ? BindingLayout::Fp16PairPlanar
+                                            : BindingLayout::Fp32QuadPlanar);
+            const auto cols = scalar ? 3 : width + 3;
+            b.shape = {2, cols};
+            b.byte_size = 2 * cols * bytes;
+            b.address_stride = 3;
+            b.hemisphere_mask = 1;
+            b.bank = 1;
+            b.base_row = 8;
+            for (unsigned i = 0; i < bytes; ++i) b.slices.push_back(2 + i);
+            std::vector<std::uint8_t> logical(b.byte_size);
+            for (std::size_t i = 0; i < logical.size(); ++i)
+                logical[i] = static_cast<std::uint8_t>(1 + (i * 3) % 251);
+            auto image = pack_binding_image(b, logical, hw);
+            require(unpack_binding_image(b, image, hw) == logical, "planar tail roundtrip");
+            const unsigned words = scalar ? 6 : 4;
+            require(image.segments.size() == bytes * words, "unexpected strided segments");
+            for (const auto& seg : image.segments) {
+                const auto n = (seg.base_row - b.base_row) / 3;
+                const auto plane = seg.slice - 2;
+                for (std::size_t lane = 0; lane < width; ++lane) {
+                    const auto col = (n / 2) * width + lane;
+                    auto expected = scalar ? logical[n * bytes + plane]
+                        : col < cols ? logical[((n % 2) * cols + col) * bytes + plane] : 0;
+                    require(image.data.at(seg.byte_offset + lane) == expected, "plane mapping/pad");
+                }
+            }
+            // Only one lane is read for a scalar, three for the last partial word.
+            image.data.resize(image.segments.back().byte_offset + (scalar ? 0 : 2));
+            bool rejected = false;
+            try { (void)unpack_binding_image(b, image, hw); }
+            catch (const std::out_of_range&) { rejected = true; }
+            require(rejected, "truncated planar tail accepted");
+        }
+    }
 }
 
 void test_token_partition_planar(bool columns = false, bool eastFirst = false)
@@ -922,6 +970,71 @@ ImageRows physical_rows(const PackedWeightImage& image, std::size_t width)
                 "page contains overlapping physical vectors");
         }
     return rows;
+}
+
+void test_striped_word_order()
+{
+    for (const unsigned width : {16u, 32u, 64u, 320u})
+        for (const unsigned stripes : {4u, 8u})
+            for (const unsigned stride : {1u, 3u}) {
+                ExecutableHardwareConfig hardware;
+                hardware.bytes_per_word = hardware.mxm_rows = hardware.mxm_columns = width;
+                hardware.tile_rows = width / 8;
+                hardware.sram_depth_rows = hardware.words_per_bank = 4096;
+                const unsigned rows = 3 * width, columns = 4 * width;
+                const auto paired = stripes == 4;
+                BinaryBinding b = make_weight(1);
+                b.layout = paired ? BindingLayout::W8A16MxmWeightPaired
+                                  : BindingLayout::W8A16MxmWeightStriped;
+                b.shape = {rows, columns};
+                b.byte_size = rows * columns;
+                b.base_row = 7;
+                b.address_stride = stride;
+                b.slices = {15, 9, 12, 13, 11, 8, 14, 10};
+                b.paged_weight = true;
+                b.page_count = 1;
+                b.page_granularity = b.page_items_per_slice_group = 2;
+                b.page_bank_count = 2;
+                b.page_storage_slices = b.slices;
+                b.page_rows = b.instruction_count = rows / 4;
+                b.page_role_group_count = 1;
+                b.page_banks = {0};
+                b.page_slice_group_bases = {0};
+                b.page_slice_group_counts = {1};
+                b.page_base_rows = {0};
+                b.page_row_counts = {rows / 4};
+                std::vector<std::uint8_t> data(b.byte_size);
+                for (unsigned i = 0; i < data.size(); ++i)
+                    data[i] = static_cast<std::uint8_t>(3 * i + 19 * (i / columns) + i / 151);
+                const auto image = pack_weight_binding_page(b, 0, data, hardware);
+                require(image.data.size() == data.size(), "word count changed during transpose");
+                const auto actual = physical_rows(image, width);
+                require(actual.size() == 16 * (rows / 4), "missing physical words");
+                for (unsigned n = 0; n < columns; ++n) {
+                    const auto side = (n / width) % 2;
+                    const auto item = n / (2 * width);
+                    const auto slice = b.slices[(paired ? item * stripes : 0) + n % stripes];
+                    for (unsigned k = 0; k < rows / width; ++k) {
+                        const auto group = (paired ? 0 : item * (rows / width)) + k;
+                        const auto row = (group + 1) * (width / stripes) - 1 - (n % width) / stripes;
+                        const auto& word = actual.at({side, slice, 7 + row * stride});
+                        for (unsigned lane = 0; lane < width; ++lane)
+                            if (word[lane] != data[(k * width + lane) * columns + n])
+                                throw std::runtime_error("striped physical word or lane mismatch");
+                    }
+                }
+                std::size_t cursor = 0;
+                for (const auto& seg : image.segments) {
+                    require(seg.byte_offset == cursor, "non-contiguous packed byte offsets");
+                    cursor += seg.vector_count * width;
+                }
+                require(cursor == image.data.size(), "unaddressed bytes in packed image");
+                b.page_storage_slices.back() = hardware.slices_per_hemisphere;
+                bool rejected = false;
+                try { (void)pack_weight_binding_page(b, 0, data, hardware); }
+                catch (const std::out_of_range&) { rejected = true; }
+                require(rejected, "invalid physical stripe accepted");
+            }
 }
 
 void test_paged_output_tail(BindingLayout layout, std::size_t rows,
@@ -1121,6 +1234,12 @@ try {
         std::cout << "Scalar broadcast DDR handoff passed\n";
         return 0;
     }
+    test_striped_word_order();
+    if (argc == 2 && std::string(argv[1]) == "--striped-word-order") {
+        std::cout << "Striped W8 physical words and byte order passed\n";
+        return 0;
+    }
+    test_planar_tail_spans();
     test_native_pair_direct_binding();
     if (argc==2 && std::string(argv[1])=="--native-pair-direct") {
         std::cout << "Native pair direct SRAM addresses and readback passed\n";

@@ -58,6 +58,70 @@ struct RowTileChoice {
     }
 };
 
+// A synchronized download must finish before its MEM queue can be
+// assigned to another TX lane. Count whole FIFO bursts, including the
+// partial tail on each queue. The two sides run together, with a separate drain per bank.
+// This is a lower bound: holes may force extra bursts and DDR may stall.
+class RowOutputTraffic {
+    using I = RowTileProblem::I;
+    std::map<I,std::map<I,std::map<I,I>>> words;
+    static void add(I &value,I n) {
+        if (n>std::numeric_limits<I>::max()-value)
+            throw std::overflow_error("row output traffic overflow");
+        value+=n;
+    }
+public:
+    void record(I bank,I side,I slice,I count) {
+        if (bank<0 || side<0 || side>=2 || slice<0 || count<1)
+            throw std::invalid_argument("invalid row output segment");
+        add(words[bank][side][slice],count);
+    }
+
+    I batches(I lanes,I depth) const {
+        if(lanes<=0 || depth<=0)
+            throw std::invalid_argument("invalid row output fabric");
+        I total=0;
+        for(const auto &[bank,sides]:words) {
+            I waves=0;
+            for(const auto &[side,queues]:sides) {
+                I bursts=0;
+                for(const auto &[slice,count]:queues) {
+                    const I n=RowTileProblem::ceilDiv(count,depth);
+                    add(bursts,n);
+                    waves=std::max(waves,n);
+                }
+                waves=std::max(waves,RowTileProblem::ceilDiv(bursts,lanes));
+            }
+            add(total,waves);
+        }
+        return total;
+    }
+};
+
+// Every session starts cold. Only actual links inside the session can
+// avoid a transfer, including a partial last group. The same calculation
+// applies to planar bytes and to already-rounded service times.
+struct RowSessionTraffic {
+    using I = RowTileProblem::I;
+    I repeat, tail;
+    static RowSessionTraffic counts(I calls,I wave) {
+        if (calls<1 || wave<1 || wave>calls)
+            throw std::invalid_argument("invalid row session length");
+        const I warm=calls-RowTileProblem::ceilDiv(calls,wave);
+        const I last=(calls-1)%wave!=0;
+        return {warm-last,last};
+    }
+    I charge(I cold,I repeatSaving,I tailSaving) const {
+        if(cold<0 || repeat<0 || tail<0 || repeatSaving<0 || tailSaving<0 ||
+           (repeat && repeatSaving>cold/repeat))
+            throw std::invalid_argument("invalid row session charge");
+        const I left=cold-repeat*repeatSaving;
+        if(tail && tailSaving>left/tail)
+            throw std::invalid_argument("invalid tail charge");
+        return left-tail*tailSaving;
+    }
+};
+
 // All candidates use the same MXM array and compute the same number of
 // matrix tiles per physical row. Compare exact clocks per physical row,
 // including the padded rows, to avoid rounding a regression into a tie.

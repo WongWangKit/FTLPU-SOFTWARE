@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -69,12 +70,37 @@ public:
     bool empty() const noexcept { return events_.empty(); }
 
 private:
+    // One instance per trace. Only immutable display fields are reused.
+    struct NativeLabels;
+    std::shared_ptr<NativeLabels> native_labels_;
     struct InstructionDetails;
     std::shared_ptr<InstructionDetails> details_;
     struct QueueRef {
         QueueKind kind{QueueKind::Mem};
         std::size_t index{0};
+        std::size_t label{0};
     };
+
+    // Keys are interned lazily, after window clipping. Several labels may
+    // describe the same resource. All share one latest event in the segment.
+    static constexpr auto unset = std::numeric_limits<std::size_t>::max();
+    struct MergeKey {
+        std::string name;
+        mutable std::size_t slot{unset};
+    };
+    // Raw parameters and actual timestamps are sampled on every issued edge.
+    struct MemLabel {
+        std::optional<std::uint64_t> pc;
+        std::size_t stream{}, map_stream{};
+        unsigned opcode{};
+        bool tap{}, synchronized{};
+        std::string resource, detail;
+        MergeKey key;
+    };
+    std::vector<MemLabel> mem_labels_;
+    void record_labeled(std::int64_t start, std::int64_t end,
+        const std::string& resource, const std::string& detail,
+        std::size_t count, bool merge, const std::string& data, const MergeKey& key);
 
     struct Event {
         std::int64_t start_cycle{0};
@@ -112,7 +138,8 @@ private:
     }
     std::vector<WaitSource> wait_sources_{};
     std::vector<Event> events_{};
-    std::unordered_map<std::string, std::size_t> last_event_by_resource_{};
+    std::unordered_map<std::string, std::size_t> slots_{};
+    std::vector<std::size_t> last_event_{};
     std::size_t mxms_per_hemisphere_{1};
     std::size_t sequence_{0};
     std::int64_t cycle_offset_{0};

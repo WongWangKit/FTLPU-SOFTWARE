@@ -53,9 +53,9 @@ def validate(kind, c, result):
             raise ValueError(f"{kind} expects a rank-{rank} {dtype} tensor for {key}")
         return value
 
-    if kind == "head_rms_norm":
+    if kind in ("head_rms_norm", "widened_scale_rms_norm"):
         x = tensor("x", 2, torch.bfloat16)
-        gamma = tensor("weight", 1, torch.float32)
+        gamma = tensor("weight", 1, torch.bfloat16 if kind == "widened_scale_rms_norm" else torch.float32)
         if (not isinstance(c["dims"], (list, tuple)) or tuple(c["dims"]) != gamma.shape
                 or gamma.shape != x.shape[-1:]
                 or result.dtype != torch.float32 or result.shape != x.shape):

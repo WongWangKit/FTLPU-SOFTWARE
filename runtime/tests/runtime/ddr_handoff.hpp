@@ -12,7 +12,14 @@ struct HandoffContext {
     std::unique_ptr<ftlpu::C2cDmaSystem> dma;
     std::uint64_t next_address{};
     std::set<std::uint32_t> requested;
-    std::map<std::uint32_t,std::shared_ptr<const StoredDdrBinding>> stored;
+    std::map<std::uint32_t,std::size_t> last_resident_use;
+    struct InputUse { unsigned mask; std::uint32_t last; };
+    std::map<std::pair<std::uint32_t,std::uint32_t>,InputUse> input_uses;
+    std::string resident_export;
+    std::size_t step{};
+    using Snapshot = std::map<std::uint32_t,std::shared_ptr<const StoredDdrBinding>>;
+    Snapshot stored;
+    std::map<std::uint32_t, Snapshot> history;
 };
 
 // An input line "@ddr:output:byte_offset" references a compiler layout from
@@ -31,6 +38,40 @@ inline std::pair<std::uint32_t,std::uint64_t> parse_ddr_reference(std::string_vi
     if (a.ec != std::errc{} || b.ec != std::errc{} || a.ptr != split || b.ptr != end)
         throw std::invalid_argument("invalid DDR output index or byte offset");
     return {output,offset};
+}
+
+// @ddr-columns:package:output:first_column names a completed package by
+// its zero-based ordinal. No input file is opened for this transfer.
+struct ColumnReference {
+    std::uint32_t package{};
+    std::uint32_t output{};
+    std::uint64_t first{},row{};
+};
+
+inline ColumnReference parse_column_reference(std::string_view text) {
+    const bool resident=text.starts_with("@sram-columns:");
+    const std::string_view prefix=resident?"@sram-columns:":
+        text.starts_with("@sram-input:")?"@sram-input:":"@ddr-columns:";
+    if (!text.starts_with(prefix)) throw std::invalid_argument("expected a DDR column reference");
+    text.remove_prefix(prefix.size());
+    ColumnReference result;
+    const auto take = [&](auto& value, bool last) {
+        const auto end=text.data()+text.size();
+        const auto parsed=std::from_chars(text.data(),end,value);
+        if (parsed.ec!=std::errc{} || (last ? parsed.ptr!=end : parsed.ptr==end || *parsed.ptr!=':'))
+            throw std::invalid_argument("invalid DDR column reference");
+        if (!last) text.remove_prefix(parsed.ptr-text.data()+1);
+    };
+    take(result.package,false);
+    take(result.output,false);
+    if(resident)take(result.row,false);
+    take(result.first,true);
+    return result;
+}
+
+// @sram-input:package:binding:mask names the original C2C input.
+inline std::string retained_input_id(unsigned package, unsigned binding) {
+    return "input:"+std::to_string(package)+":"+std::to_string(binding);
 }
 
 // Publish a new snapshot only when every requested output was stored.

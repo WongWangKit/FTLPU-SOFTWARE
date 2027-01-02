@@ -1,0 +1,49 @@
+{
+  "sources": {
+    "before_denoise.py": "530b007c1d689c3ee1fc1690527f5253522d2da6b44dd326bec99faaf9f72fff",
+    "scheduling_minimax_h3.py": "307d5bf755337ef00c47237f9ac8be116e627d26e1df3b5f0bd504a80f9de8dd",
+    "transformer_minimax_h3.py": "435873d9bc26b8770342961e18cb20324aeeaa4d045e85e0941638d4857d7db3"
+  },
+  "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+  "diffusers": "f53d552036a0d1bd5570782a39cd40cfabf112bc",
+  "patch": [
+    1,
+    2,
+    2
+  ],
+  "latent": [
+    4,
+    16,
+    16
+  ],
+  "audio": [
+    2,
+    16
+  ],
+  "order": [
+    "text",
+    "audio",
+    "video"
+  ],
+  "rows": [
+    32,
+    32,
+    256
+  ],
+  "condition_rows": 0,
+  "shifts": {
+    "video": 12,
+    "audio": 3
+  },
+  "sigma": 1,
+  "timestep": [
+    0.0
+  ],
+  "inputs": {
+    "positions.f32": "c880a680c82396a7a3b8fd4bbf8f3571e84947d23eeddd724a93be70ab50520a",
+    "tags.i64": "bd3e03aa42b3e98d2ddd1a08684d3a37c311ec4d7af267e5c612013f134347d9",
+    "timestep.f32": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+    "adaln_indices.i64": "bd3e03aa42b3e98d2ddd1a08684d3a37c311ec4d7af267e5c612013f134347d9"
+  },
+  "rotary_fp32_exact": true
+}

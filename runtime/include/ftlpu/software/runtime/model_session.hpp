@@ -6,6 +6,7 @@
 #include "ftlpu/software/runtime/session_memory_planner.hpp"
 #include "ftlpu/software/runtime/weight_prefetch_plan.hpp"
 #include "ftlpu/software/runtime/row_table_input.hpp"
+#include "ftlpu/software/runtime/resident_column_map.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -123,11 +124,32 @@ public:
     void load(ModelPackage package, std::uint64_t first_free_ddr_address);
     std::uint64_t first_free_ddr_address() const { return executable_ddr4_address_; }
     void retain_output_in_ddr(const std::string& name);
+    // A handle belongs to this drained chip session. A subsequent load
+    // may consume a rectangular column view only at the original address.
+    // Publish a specified physical copy of an immutable external input
+    // to later invocations after this program has drained.
+    void retain_resident_input(const std::string& name,const std::string& id,unsigned mask);
+    void retain_resident_output(const std::string& name, const std::string& id);
+    void bind_resident_columns(const std::string& name,const std::string& id,
+                               std::size_t row,std::size_t column,bool last);
+    bool has_resident_columns() const { return !resident_columns_.empty(); }
+
+    // An offline check can carry descriptors between packages. Its result
+    // cannot be imported into the runtime's live set.
+    struct ResidentExport { std::uint64_t abi; ResidentMatrix value; };
+    using ResidentDescriptors = std::map<std::string, ResidentExport>;
+    void verify_resident_placement(ResidentDescriptors& preview);
+    // Opt in only for a linked invocation chain with immutable column views.
+    void enable_column_transfer_batching(bool enabled) noexcept { batch_columns_ = enabled; }
     std::shared_ptr<const StoredDdrBinding> stored_output(const std::string& name) const;
     // Pass the producer's first_free_ddr_address() to load() before
     // binding its outputs. The reservation covers the complete snapshot.
     void bind_ddr_input(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
                         std::uint64_t logical_byte_offset);
+    // Bind an immutable, whole-word column slice of a prior matrix result.
+    // The only data path is DMA.Store -> DDR -> DMA.Load on the same chip.
+    void bind_ddr_columns(const std::string& name, std::shared_ptr<const StoredDdrBinding> source,
+                          std::uint64_t first_column);
     // Connect external state values between successive run() calls. All
     // declared edges advance together after the last successful invocation.
     void bind_recurrent_io(const std::string& input, const std::string& output);
@@ -260,11 +282,21 @@ private:
         const ExecutableHardwareConfig& hardware) const;
     void submit_input_page(const C2cWeightPage&, const std::string& resource, std::string detail);
     bool try_batch_planar_inputs(const BinaryProgram&, const SessionInvocationPlan&);
+    struct ResidentImport { std::string id; std::size_t row,first; bool last; };
+    std::map<std::string,ResidentImport> resident_imports_;
+    std::map<std::string,std::string> resident_exports_;
+    ResidentDescriptors resident_columns_;
+    struct RetainedInput { std::string id; unsigned mask; };
+    std::map<std::string,RetainedInput> retained_inputs_;
+    ResidentDescriptors checked_inputs_;
+    ResidentDescriptors check_resident_columns(const BinaryProgram&, const SessionInvocationPlan&,
+                                const ResidentDescriptors&);
     void upload_binding_through_c2c(
         const BinaryBinding& binding, std::span<const std::uint8_t> data,
         const ExecutableHardwareConfig& hardware,
         std::string trace_resource, std::string trace_detail,
-        const StoredDdrBinding* source = nullptr, std::uint64_t logical_byte_offset = 0);
+        const StoredDdrBinding* source = nullptr, std::uint64_t logical_byte_offset = 0,
+        std::optional<std::uint64_t> first_column = std::nullopt);
     void upload_table_input(const BinaryBinding&, const RowTableInput&,
                             const ExecutableHardwareConfig&);
     std::vector<std::uint8_t> download_binding_through_c2c(
@@ -290,8 +322,12 @@ private:
     std::uint64_t external_ddr_end_{0};
     std::uint64_t executable_ddr4_address_{0};
     std::unordered_map<std::string, std::shared_ptr<StoredDdrBinding>> ddr_outputs_;
-    std::unordered_map<std::string,
-        std::pair<std::shared_ptr<const StoredDdrBinding>, std::uint64_t>> ddr_inputs_;
+    struct DdrInput {
+        std::shared_ptr<const StoredDdrBinding> source;
+        std::uint64_t byte_offset;
+        std::optional<std::uint64_t> first_column{};
+    };
+    std::unordered_map<std::string, DdrInput> ddr_inputs_;
     struct RecurrentSource { std::string output; std::uint64_t byte_offset; };
     std::map<std::string,RecurrentSource> recurrent_io_;
     std::vector<std::pair<std::uint32_t,C2cWeightSegment>> ddr_input_segments_;
@@ -299,6 +335,7 @@ private:
     std::optional<std::uint32_t>
         ddr_peak_bandwidth_mbytes_per_second_override_{};
     bool executable_clock_active_{false};
+    bool batch_columns_{false};
     bool execution_trace_enabled_{false};
     bool mem_execution_trace_enabled_{false};
     bool execution_trace_has_segment_{false};

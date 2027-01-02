@@ -192,7 +192,7 @@ auto improveFrontiers=[&]() {
       }
       if(limit>=base)continue;
       if(n<size)for(I j=n;j<size;++j)ref[j]=fixed[j]?fixed[j]:right;
-      else if(limit<done){done=limit;selectedEpoch=plan;best=ref;}
+      else if(limit+receivePenalty[plan]<done+receivePenalty[selectedEpoch]){done=limit;selectedEpoch=plan;best=ref;}
       groupOrders.emplace_back(plan,std::move(ref));
     }
   }

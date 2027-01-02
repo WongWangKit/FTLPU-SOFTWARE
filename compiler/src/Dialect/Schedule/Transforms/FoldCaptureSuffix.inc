@@ -149,9 +149,9 @@ auto foldCaptureSuffix=[&](I start,I stop,const Cut &cut)->bool {
     }
   return true;
 };
-if(allowFold) {
+if(stage==HeadCutStage::Fold) {
   bool changed=false;
   for(auto i=std::next(cuts.begin());i!=cuts.end();++i)
     changed|=foldCaptureSuffix(std::prev(i)->first,i->first,i->second);
-  if(changed){compactHeadPageCuts(false);return;}
+  if(changed){compactHeadPageCuts(HeadCutStage::Shared);return;}
 }

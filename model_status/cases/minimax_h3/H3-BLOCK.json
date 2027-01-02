@@ -2,51 +2,55 @@
   "sheet": "H3",
   "order": 10,
   "tracking": {
-    "owner": "",
-    "stage": "未登记",
-    "updated": "",
-    "blocker": "",
-    "next_action": "",
+    "owner": "Codex",
+    "stage": "待复核",
+    "updated": "2026-12-30",
+    "blocker": "六段对原生 W8 均逐位一致。官方 BF16 对照两处残差的相对 L2 和逐项误差均超限。",
+    "next_action": "跟踪 W8 量化和 PV 前 BF16 舍入的影响，保持原门槛。继续减少 QKV 到 O 的矩阵单元空闲。",
     "reviewer": "",
-    "software": "",
-    "cmodel": "",
-    "evidence": "",
-    "icu": "",
-    "command": "",
-    "mac": ""
+    "software": "codex/h3-block-s320-1228 · e5211ad / 02d4427 · runner 0e0a5513 · manifest 9bb28acf（gpu01 加速版）",
+    "cmodel": "59823c2b · ranges 20261230 · MAX FIFO32 / NVX2 / BANKED · 6831c87e",
+    "evidence": "results/minimax_h3_fl2va_lpu_max/public_lowering/block_s320/resident/summary.json",
+    "icu": "results/minimax_h3_fl2va_lpu_max/public_lowering/block_s320/resident/icu-index.csv",
+    "command": "FTLPU_SIM_MXM_THREADS=4 FTLPU_PACKAGE_TRACE=full FTLPU_PIN_MXM_RESULT_STREAMS=0 bash \"$S/compiler/tests/h3_block_run.sh\" \"$R/b/runtime\" run1 （复现步骤见 results/minimax_h3_fl2va_lpu_max/public_lowering/block_s320/resident/REPRO.md）",
+    "mac": "60.46172% / 83.74684%"
   },
   "data": {
     "id": "H3-BLOCK",
-    "model": "H3 Omni Transformer",
-    "scope": "第 0 层 · 完整 DiT block",
-    "shape": "packed tokens / H5376",
-    "target": "LPU-MAX · 4 MXM · 1 GHz · 1.2 TB/s",
-    "precision": "待验",
-    "result": "待测试",
-    "error": null,
-    "cosine": null,
-    "cycles": null,
-    "mxm": null,
-    "vxm": null,
-    "timing": null,
+    "model": "MiniMax H3 FL2VA",
+    "scope": "第 0 层完整 DiT Block · S320",
+    "shape": "S320 × H5376，32 文本 + 32 音频 + 256 视频，56 头 × 128",
+    "target": "LPU-MAX FIFO32 · NVX2 · BANKED · 4 MXM · 16 VXM",
+    "precision": "投影 W8A16，FP32 累加，调制与残差显式 BF16 舍入",
+    "result": "原生 W8 逐位一致，官方 BF16 精度未通过",
+    "error": 0.006639524423562481,
+    "cosine": 0.9999779922433082,
+    "cycles": 503856,
+    "mxm": "62.51627% / 86.59264%",
+    "vxm": "6.27146% / 8.68673%",
+    "timing": "首装至就绪 [0,503856)，净 363,763 拍。4 MXM 62.51627% / 86.59264%，16 VXM 6.27146% / 8.68673%，有效 MAC 60.46172% / 83.74684%。初装 8,852，六段装载共 24,215，纯等页 115,878，中间 DDR 交接 0，末次诊断回读另计 34,704 拍。",
     "container_kib": null,
-    "host_ops": null,
-    "progress": "后续集成项。已验收第 0 层 attention；FFN 单列验收。",
-    "todo": "代表层两项通过后，再核对调制、残差和完整 block 输出。",
-    "review": "待验收",
-    "detail": null,
-    "pipeline": null,
-    "segments": null,
-    "step2": null,
-    "step3": null,
-    "trace_scope": null,
+    "host_ops": 0,
+    "progress": "同一 ModelSession 连续执行六包，193 个片上绑定。相对六阶段 DDR 对照，含外存 1,110,324 → 503,856 拍（减少 54.62%），净 436,249 → 363,763。两处残差各 1,720,320 项与原生 W8 逐位一致。",
+    "todo": "复核精度。原版模型只替换 W8 权重时，整层相对 L2 已达 0.68429%。保留逐项和整层门槛。",
+    "review": "误差和余弦以原版 Diffusers BF16 整层为准。两处残差相对 L2 为 0.86485% 和 0.66395%，逐项超限 654,654 和 923,622。整层对同 W8 连续权重的 CPU 参考也有 195,902 项超限。",
+    "detail": "实测 669 帧、169 个权重页。45 块 SwiGLU 单遍 II=1。两段 RMSNorm 与 AdaLN 合计 14,756 净拍，整层有效同算 75,625 拍，净双空闲 15,868 拍。",
+    "pipeline": "整层 Pipeline Viewer",
+    "segments": "六段实发 ICU 索引",
+    "step2": "整层实测与复现入口",
+    "step3": "逐版对照及误差",
+    "trace_scope": "MAX FIFO32 / NVX2 CModel，仅第 0 层 BF16 [320,5376] → [320,5376]。合成 hidden，官方权重本地 W8 量化。t=0 的条件表和位置在层外预计算，设备装载计时。无跨调用持久状态。",
     "idle": null,
-    "total_window": null,
-    "net_window": null
+    "total_window": 503856,
+    "net_window": 363763
   },
   "meta": {
     "error": {
-      "format": "0.0000%"
+      "format": "0.0000%",
+      "comment": [
+        "整层对固定版官方 Diffusers BF16 的相对 L2，阈值 0.001。原生 W8 输出位差为 0。",
+        "Codex"
+      ]
     },
     "cosine": {
       "format": "0.000000"
@@ -59,6 +63,22 @@
     },
     "host_ops": {
       "format": "0"
+    },
+    "pipeline": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/block_s320/resident/pipeline.html",
+      "comment": [
+        "runtime.pipeline.csv SHA-256 16db85fd22c5b36f1550c829b4bc2aba4e1febfdf176e57fb6a86ecc26bd8def\n实测包含最后 34,704 拍诊断，双窗口均截至输出就绪。",
+        "Codex"
+      ]
+    },
+    "segments": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/block_s320/resident/icu-index.csv"
+    },
+    "step2": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/block_s320/resident/README.md"
+    },
+    "step3": {
+      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/public_lowering/block_s320/resident/ledger.json"
     }
   }
 }

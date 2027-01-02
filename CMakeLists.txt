@@ -85,5 +85,10 @@ add_subdirectory(runtime)
 add_subdirectory(compiler/native)
 option(FTLPU_BUILD_COMPILER "Build the LLVM/MLIR compiler" ON)
 if(FTLPU_BUILD_COMPILER)
+    # On Unix the pinned LLVM module checks C compiler flags as well.
+    # Keep the standalone runtime and native-only builds C++ only.
+    if(UNIX AND NOT CMAKE_C_COMPILER_LOADED)
+        enable_language(C)
+    endif()
     add_subdirectory(compiler)
 endif()
