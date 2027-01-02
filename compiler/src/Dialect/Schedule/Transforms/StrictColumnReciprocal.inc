@@ -5,7 +5,7 @@
     } else if(ops.size()==5 && first.getKind()=="reciprocal") {
         if(binary || reduce || count!=1 || !lhs.both ||
            !x.getElementType().isF32() || z!=x)
-            return first.emitError("invalid NVX2 denominator geometry");
+            return first.emitError("invalid NVX3 denominator geometry");
         const char *kinds[]={"reciprocal","multiply","multiply","add","multiply"};
         for(unsigned i=0;i<ops.size();++i) {
             auto step=ops[i];
@@ -14,7 +14,7 @@
                ((i==2 || i==3) && !step.getUseImmediate()) ||
                (i==1 && (step.getUseImmediate() || step.getRhs()!=first.getLhs())) ||
                (i==4 && (step.getUseImmediate() || step.getRhs()!=first.getResult())))
-                return step.emitError("invalid NVX2 reciprocal correction");
+                return step.emitError("invalid NVX3 reciprocal correction");
             prior=step.getResult();
         }
         mirrorNormInput=true;

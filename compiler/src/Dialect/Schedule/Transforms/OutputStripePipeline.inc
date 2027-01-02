@@ -415,7 +415,7 @@ auto interleaveOutputWave=[&]() {
       if(seen.insert(rank).second)solve(rank,true);
     }
   }
-  // Issue late heads in two independent streams. Keep FIFO and NVX2
+  // Issue late heads in two independent streams. Keep FIFO and NVX3
   // work upstream of the final short opening, then drain pending context
   // work on the physical units free in that opening.
   for(bool siblingFirst:{false,true})for(I shift:{0,1,2,4,8,16,32,-1,-2,-3,-4,-5,-6,-7}) {

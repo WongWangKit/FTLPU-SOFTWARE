@@ -343,7 +343,7 @@ Tensor lowerPlanarRowSoftmax(const std::string &name, const Tensor &scores, floa
   const bool replayScores=keys*8>hemisphereWords;
   if(columnFlash && (!keyMajorTiles || !bf16ProbabilityWords || queries!=word ||
                      keys!=word || chunk!=word || replayScores))
-    throw std::runtime_error("NVX2 FlashAttention needs a single full key-major tile");
+    throw std::runtime_error("NVX3 FlashAttention needs a single full key-major tile");
   mlir::NamedAttrList attrs(policies);
   attrs.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
   if (replayScores && target.icu_memory().common_barrier_encoding_version==1 &&

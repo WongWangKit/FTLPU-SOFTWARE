@@ -120,7 +120,7 @@ def test(args, root):
         ("ffn-miss", [*select, "--triton-tuning", miss], "Triton fallback", 0),
     ]:
         binary = build(args, root, name, source, flags, message, tiles)
-        assert b"NVX1" in binary.read_bytes()
+        assert b"NVX3" in binary.read_bytes()
         work = binary.parent
         expected = ffn.fixture(work, *spec)
         run(work, "run", [args.runner, binary, work / "inputs.txt", work / "result", work / "pipeline.csv"])

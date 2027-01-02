@@ -17,7 +17,7 @@
 namespace ftlpu::software::runtime {
 
 // Logical ticks are zero based. NMX2 admits a descriptor on edge cycle+1,
-// NVX1 compares its command start directly to cycle. Keep the encoded last
+// NVX3-local compares its command start directly to cycle. Keep the encoded last
 // edge in the drain guard too. This is a minimum reservation, never proof
 // that a resident controller or its SR propagation has finished.
 template<class Visit>
@@ -44,8 +44,6 @@ void visit_native_issue_windows(const BinaryProgram& program, Visit visit)
             const auto [vxm, rows] = decode_vxm_program_image(image.words);
             for (const auto& run : vxm.runs) {
                 const auto& cmd = run.command.resident;
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
                 if (run.command.groups) {
                     const auto count = cmd.count * (run.per_token ? rows : 1u);
                     const auto &g = *run.command.groups;
@@ -53,19 +51,7 @@ void visit_native_issue_windows(const BinaryProgram& program, Visit visit)
                           std::uint64_t(run.start) + VxmGroupTiming::last(g, count, cmd.interval));
                     continue;
                 }
-#endif
-                if (run.command.columns) {
-                    // The common drain guard already includes superlane skew.
-                    // The final execute pulse may precede the last ALU by
-                    // many hops. Reserve through the last result on SL0.
-                    const auto count = cmd.count * (run.per_token ? rows : 1u);
-                    const auto last = std::uint64_t(run.start) +
-                        vxm_column_last_result(*run.command.columns, count, cmd.interval);
-                    visit("NVX2", image.unit, std::uint64_t(run.start), last);
-                    continue;
-                }
-#endif
-                reserve("NVX1", run.start, std::uint64_t(cmd.count) * (run.per_token ? rows : 1),
+                reserve("NVX3-local", run.start, std::uint64_t(cmd.count) * (run.per_token ? rows : 1),
                         cmd.interval, 0);
             }
             break;
@@ -122,7 +108,7 @@ inline const BinaryTimeline* common_page_window(const BinaryProgram& program,
 
 inline bool timed_vector_program(std::string_view kind)
 {
-    return kind == "NVX2" || kind == "NVX3";
+    return kind == "NVX3";
 }
 
 // The one-edge window encodes a HOLD before the next logical issue, not
@@ -154,8 +140,8 @@ inline bool frozen_page_program(const BinaryProgram& program)
 
 // A stop inside a multi-page task must be a declared page rendezvous. Each
 // NMX2 descriptor owns its entire admission-to-last-issue span, including
-// repeat gaps. NVX1 backpressure has no such fixed end. A mixed task
-// qualifies for this legacy proof only when every use precedes the first NVX1
+// repeat gaps. NVX3-local backpressure has no such fixed end. A mixed task
+// qualifies for this legacy proof only when every use precedes the first NVX3-local
 // command. The MEM/SR calendar and actual drain checks still apply.
 inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const BinaryProgram& program)
 {
@@ -189,7 +175,7 @@ inline std::optional<std::set<std::uint64_t>> drained_mxm_page_stops(const Binar
 
 // The value is the earliest possible launch, before the MEM/SR lease.
 // C -> C means a serial transfer. Only an actual, checked barrier may
-// separate an untimed NVX1 domain from a later overlap interval.
+// separate an untimed NVX3-local domain from a later overlap interval.
 using MixedPageFloors = std::map<std::uint64_t, std::uint64_t>;
 
 inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
@@ -212,14 +198,14 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
     }
     if (floors.size() < 2 && !frozen) return {};
     bool valid = true, mxm = false;
-    // NVX2 and independent NVX3 validate all slots and fixed issue times, including the
+    // Independent NVX3 validate all slots and fixed issue times, including the
     // last result. It neither waits for data nor retries a failed read.
-    // NVX1 can stall, so its presence still serializes the entire epoch.
+    // NVX3-local can stall, so its presence still serializes the entire epoch.
     // Both kinds must respect the guard and stop-to-ready exclusion.
     std::set<std::uint64_t> vectors, untimed;
     bool timedColumns=false;
     visit_native_issue_windows(program, [&](const char* kind, auto, auto begin, auto last) {
-        if (std::string_view(kind) == "NVX1" || std::string_view(kind) == "NVX3-broadcast") {
+        if (std::string_view(kind) == "NVX3-local" || std::string_view(kind) == "NVX3-broadcast") {
             vectors.insert(begin);
             untimed.insert(begin);
         } else if (timed_vector_program(kind)) {
@@ -231,7 +217,7 @@ inline MixedPageFloors mixed_page_floors(const BinaryProgram& program)
         if (next == floors.end()) return;
         // Only deterministic NMX2 descriptors may straddle a held edge.
         // Keep the binary's all-superlane vector exclusion and the legacy
-        // backpressure guard for NVX1, including very early first stops.
+        // backpressure guard for NVX3-local, including very early first stops.
         if (frozen && std::string_view(kind) == "NMX2") return;
         const auto tail = frozen && timed_vector_program(kind)
             ? std::uint64_t(program.hardware.tile_rows) : guard;

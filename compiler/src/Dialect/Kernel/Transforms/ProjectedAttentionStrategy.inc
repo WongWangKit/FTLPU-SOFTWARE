@@ -93,30 +93,30 @@ static void selectGraphColumns(mlir::func::FuncOp function, Planner &planner,
            function.getNumResults()!=1 ||
            std::distance(function.getOps<fc::kernel::FlashAttentionOp>().begin(),
                          function.getOps<fc::kernel::FlashAttentionOp>().end())!=1)))
-        throw std::runtime_error("NVX2 Q/K requires standalone projected rotary heads");
+        throw std::runtime_error("NVX3 Q/K requires standalone projected rotary heads");
       for(auto op:function.getOps<fc::kernel::MultiAxisRopeOp>())
         if(op.getInput().getType().getDimSize(0)!=planner.target.memory().bytes_per_word)
-          throw std::runtime_error("NVX2 Q/K requires complete token words");
+          throw std::runtime_error("NVX3 Q/K requires complete token words");
       planner.columnQK=true;
 #else
-      throw std::runtime_error("NVX2 Q/K requires the experimental column target");
+      throw std::runtime_error("NVX3 Q/K requires pipelined VXM candidates");
 #endif
     }
     if(function->hasAttr("ftlpu.experimental_vxm_flash")) {
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
       if(!function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_flash") ||
          !planner.residentHeadRotary || planner.target.streams().streams_per_direction!=32)
-        throw std::runtime_error("NVX2 FlashAttention requires resident rotary attention");
+        throw std::runtime_error("NVX3 FlashAttention requires resident rotary attention");
       planner.columnFlash=true;
 #else
-      throw std::runtime_error("NVX2 FlashAttention requires the experimental column target");
+      throw std::runtime_error("NVX3 FlashAttention requires pipelined VXM candidates");
 #endif
     }
     selectProjectionColumns(function,planner,directColumns);
     if (function->hasAttr("ftlpu.experimental_vxm_qk_products")) {
       if(!planner.columnQK || !planner.splitMxmResults ||
          !function->hasAttrOfType<mlir::UnitAttr>("ftlpu.experimental_vxm_qk_products"))
-        throw std::runtime_error("column product fusion requires split NVX2 Q/K");
+        throw std::runtime_error("column product fusion requires split NVX3 Q/K");
       planner.fuseColumnProducts=true;
       planner.exposeValueProjection=function.getNumResults()==3;
     }
@@ -129,8 +129,8 @@ static void selectGraphColumns(mlir::func::FuncOp function, Planner &planner,
       planner.streamValueProjection=true;
     }
   }
-  saved.verify("ftlpu.plan.column_qk",planner.columnQK,"NVX2 Q/K plan mismatch");
-  saved.verify("ftlpu.plan.column_flash",planner.columnFlash,"NVX2 FlashAttention plan mismatch");
+  saved.verify("ftlpu.plan.column_qk",planner.columnQK,"NVX3 Q/K plan mismatch");
+  saved.verify("ftlpu.plan.column_flash",planner.columnFlash,"NVX3 FlashAttention plan mismatch");
   planner.pairSoftmaxRows=saved.select("ftlpu.plan.paired_softmax_rows",
       planner.residentHeadRotary && planner.residentProjectionWidth>0 && !planner.columnFlash &&
       planner.target.memory().bytes_per_word%2==0,
@@ -138,7 +138,7 @@ static void selectGraphColumns(mlir::func::FuncOp function, Planner &planner,
   // Keep the physical list scheduler for shallow banks. Splitting a
   // score wave in SSA keeps a second generation of probability and
   // score words live. If two full waves do not fit, it can also prevent
-  // independent probability/score columns from sharing an NVX2 issue.
+  // independent probability/score columns from sharing an NVX3 issue.
   // A supplied plan records its topology and still goes through physical
   // allocation and port checks, regardless of this creation preference.
   const auto &limits=planner.target.throughput();

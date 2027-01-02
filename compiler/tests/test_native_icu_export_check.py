@@ -26,12 +26,12 @@ class NativeExportTest(unittest.TestCase):
         ]
 
     def test_vxm_template_outer_and_tail(self):
-        payload = struct.pack("<24I", 0, 4625, 15, 32, 1, 3, 5, 32, 3, 64, 25, *([0]*13))
-        header = struct.pack("<4s3I", b"NVX1", 1, 0x80000004, 1)
+        payload = struct.pack("<12I", 0x80040420, *([0]*11))
+        header = struct.pack("<4s3I", b"NVX3", 1, 0x80000004, 1)
         def image(tag, period):
             return header + payload + struct.pack("<5I", 468, tag, period, 3000, 0)
         good = image(2 << 12, 829)
-        expected = struct.pack("<4sII", b"NVX1", 1, 4)
+        expected = struct.pack("<4sII", b"NVX3", 1, 4)
         for start in (468, 1297, 2126, 3000):
             expected += struct.pack("<I", start) + payload
         self.assertEqual(expand_vxm_templates(good), expected)
@@ -59,33 +59,10 @@ class NativeExportTest(unittest.TestCase):
             writer.writerows(self.rows)
         return check_native_exports(self.image, self.root, {"NMX2"}, task=self.task)
 
-    def test_column_payload_in_vxm_store(self):
-        # NVX1 is the runtime store ID. The payload contains a column run
-        # with a stream input and one immediate literal.
-        raw = struct.pack("<4s11I", b"NVX2", 1, 1, 9353, 2, 320, 1, 15, 1,
-                          18947, 49217, 3212836864)
-        self.image.write_bytes(struct.pack("<III", 2, 0, 12) + raw)
-        (self.root / "vxm.bin").write_bytes(raw)
-        (self.root / "program.json").write_text(json.dumps(
-            dict(native_image_count=1, native_image_words_32=12)))
-        (self.root / "native_images.csv").write_text(
-            "file,format,unit,words,bytes,runs_file\nvxm.bin,NVX1,0,12,48,runs.csv\n")
-        (self.root / "runs.csv").write_text(
-            "pc,accept_cycle,per_token,active_mask,repeat,interval,task_rows,isa,word_offset,word_count\n"
-            "0,9353,0,1,320,1,1,NVX2,3,9\n")
-        data = ("pc,word_offset,accept_cycle,first_column,column,op_code,issue_offset,output_format,"
-                "emit,output_pair,repeat,interval,lhs_source,lhs_index,lhs_format,lhs_bits,lhs_delay,"
-                "rhs_source,rhs_index,rhs_format,rhs_bits,rhs_delay\n"
-                "0,9,9353,15,0,3,37,FP32,0,0,320,1,Stream,0,BF16,0,0,Immediate,0,FP32,3212836864,0\n")
-        columns = self.root / "vxm_columns.csv"
-        columns.write_text(data)
-        self.assertEqual(check_native_exports(self.image, self.root, {"NVX2"}), 1)
-        with self.assertRaises(AssertionError):
-            check_native_exports(self.image, self.root, {"NVX1"})
-        for value in ("3212836864", "9353", "37"):
-            columns.write_text(data.replace(value, "7"))
+    def test_reject_old_vxm_stores(self):
+        for magic in (b"NVX1", b"NVX2"):
             with self.assertRaises(ValueError):
-                check_native_exports(self.image, self.root, {"NVX2"})
+                expand_vxm_templates(struct.pack("<4s3I", magic, 1, 0x80000001, 1))
 
     def test_signed_step_and_defaults(self):
         self.assertEqual(self.audit(), 1)

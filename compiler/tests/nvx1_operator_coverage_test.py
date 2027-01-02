@@ -77,7 +77,7 @@ def run(compiler, target, folder, selected):
             with (out/'compile.log').open('wb') as log:
                 subprocess.run(cmd, cwd=out, check=True, stdout=log, stderr=subprocess.STDOUT)
                 data = (out/'program.ftlpu').read_bytes()
-                assert b'NVX1' in data
+                assert b'NVX3' in data
                 schedule = (out/'decoder_layer.schedule.mlir').read_text()
                 assert 'ftlpu.schedule.native_vxm_frames ' in schedule and 'ftlpu.schedule.vxm ' not in schedule
                 if name.startswith('add'):

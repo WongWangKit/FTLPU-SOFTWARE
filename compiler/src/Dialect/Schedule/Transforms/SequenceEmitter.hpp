@@ -25,15 +25,15 @@ class SequenceEmitter {
             p.field("base_row")+p.field("instruction_count")>target.memory().sram_depth_rows ||
             p.field("bank")<0 || p.field("bank")>=target.memory().banks_per_slice ||
             p.home.getAs<mlir::StringAttr>("hemisphere").getValue()!="both")
-            throw std::runtime_error("NVX1 requires in-bounds mirrored planar words");
+            throw std::runtime_error("NVX3 requires in-bounds mirrored planar words");
         for(int64_t i=0;i<p.bytes();++i)
             if(p.slice(i)<0 || p.slice(i)>=target.memory().slices_per_hemisphere)
-                throw std::runtime_error("NVX1 MEM slice out of range");
+                throw std::runtime_error("NVX3 MEM slice out of range");
     }
     void frame(unsigned opcode,Port a,Port b,Port out,int64_t n,
                bool reduce=false,float imm=0.f,unsigned lut=0,bool maximum=false) {
         if(n<=0 || (reduce && n>native::maxResidentRows))
-            throw std::runtime_error("NVX1 reduction outside resident repeat range");
+            throw std::runtime_error("NVX3 reduction outside resident repeat range");
         if(n>native::maxResidentRows) {
             for(int64_t i=0;i<n;i+=native::maxResidentRows)
                 frame(opcode,a.at(i*a.stride,a.stride),b.at(i*b.stride,b.stride),
@@ -44,12 +44,12 @@ class SequenceEmitter {
         validate(a,n); if(b)validate(b,n); validate(out,reduce?1:n);
         if (b)for(int i=0;i<a.bytes();++i)for(int j=0;j<b.bytes();++j)
             if(a.slice(i)==b.slice(j))throw std::runtime_error(
-                "NVX1 overlapping binary MEM readers, opcode="+std::to_string(opcode)+
+                "NVX3 overlapping binary MEM readers, opcode="+std::to_string(opcode)+
                 " slice="+std::to_string(a.slice(i))+" lhs_row="+std::to_string(a.field("base_row")+a.row)+
                 " rhs_row="+std::to_string(b.field("base_row")+b.row)+" count="+std::to_string(n));
         const bool narrow=out.bytes()==2;
         if(narrow && (opcode || b || reduce || lut))
-            throw std::runtime_error("NVX1 BF16 write needs a pure conversion frame");
+            throw std::runtime_error("NVX3 BF16 write needs a pure conversion frame");
         VxmCommand cmd;
         auto &resident=cmd.resident;
         auto &cfg=resident.config;
@@ -104,7 +104,7 @@ class SequenceEmitter {
             index=arg.getArgNumber();
             for(auto b:op->getBlock()->getOps<BindingOp>())
                 if(b.getAccess()=="input" && b.getIndex()==index) {
-                    if(b.getPlacement()!=p.home)throw std::runtime_error("inconsistent NVX1 input placement");
+                    if(b.getPlacement()!=p.home)throw std::runtime_error("inconsistent NVX3 input placement");
                     return v;
                 }
             s.addOperands(v);
@@ -135,7 +135,7 @@ public:
         r.setInsertionPoint(op);
         if(target.memory().hemispheres!=2 || target.streams().streams_per_direction!=32 ||
            target.throughput().vxm_alus!=16)
-            throw std::runtime_error("NVX1 planar task requires paired 8-stage chains");
+            throw std::runtime_error("NVX3 planar task requires paired 8-stage chains");
     }
     void emit(stream::SequenceOp seq) {
         if(seq.getInputs().size()!=op->getNumOperands() || seq.getOutputs().size()!=op->getNumResults() ||

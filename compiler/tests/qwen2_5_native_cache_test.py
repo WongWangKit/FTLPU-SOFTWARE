@@ -173,7 +173,7 @@ def execute(args, folder, prefix=None):
         cmd += ['--decode-past-len', '32', '--decode-current-len', '1']
     run(folder, 'compile', [*cmd, '--verify-icu-issues', '--output', image])
     data = image.read_bytes()
-    if b'NMX2' not in data or b'NVX1' not in data:
+    if b'NMX2' not in data or b'NVX3' not in data:
         raise ValueError('missing native MXM or VXM executable')
     if args.suite == 'both':
         plan, replay = folder/'plan.mlir', folder/'replay.ftlpu'

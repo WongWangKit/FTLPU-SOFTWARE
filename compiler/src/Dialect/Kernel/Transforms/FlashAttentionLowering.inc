@@ -315,7 +315,7 @@ Tensor lowerFlashAttention(const std::string &name, const Tensor &q,
         auto probability=flashExpDifference(prefix+".shift_exp",score,nextMax);
         pairColumns(1,false);
         // A one-key tile already is its FP32 column sum; reuse the producer.
-        // Keep the accumulator and the reciprocal in distinct NVX1
+        // Keep the accumulator and the reciprocal in distinct NVX3
         // frames. The terminal inverse below consumes the FP32 sum.
         Tensor blockSum=keys==1?probability:
             flashTimeOp(prefix+".row_sum",probability,"multiply","f32",nullptr,1.f,"add");

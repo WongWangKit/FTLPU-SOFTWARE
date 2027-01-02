@@ -71,11 +71,11 @@ def check(root, build, target, qwen_weights=None, video=False, device_cases=None
             "--compute-imem-segments")
         assert "host_operations=0" in (folder / "compiled_stage_file_runner.log").read_text().split()
         from native_icu_export_check import check_native_exports
-        required = {"NMX2"} if label in ("matmul", "qwen35_slice") else {"NMX2", "NVX1"}
+        required = {"NMX2"} if label in ("matmul", "qwen35_slice") else {"NMX2", "NVX3"}
         check_native_exports(folder / "actual.runtime.ftlpu", folder / "runtime_icu_programs", required)
         schedule = (folder / "decoder_layer.schedule.mlir").read_text()
         assert "ftlpu.schedule.vxm " not in schedule
-        if "NVX1" in required:
+        if "NVX3" in required:
             assert "ftlpu.schedule.native_vxm_frames " in schedule
         if callable(expected):
             expected = expected(folder)

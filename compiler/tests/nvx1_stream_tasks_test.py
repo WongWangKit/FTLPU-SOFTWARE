@@ -1,4 +1,4 @@
-"""Public Kernel -> physical Stream -> NVX1, including replay and rejection."""
+"""Public Kernel -> physical Stream -> NVX3, including replay and rejection."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -36,7 +36,7 @@ def check(compiler, target, root):
             run(compiler, "--input", src+".mlir", "--input-stage", src, "--output",
                 src+".ftlpu", "--verify-icu-issues")
         image = (root/"kernel.ftlpu").read_bytes()
-        assert b"NVX1" in image and image == (root/"stream.ftlpu").read_bytes(), name
+        assert b"NVX3" in image and image == (root/"stream.ftlpu").read_bytes(), name
         if name == "add32":
             assert "target_port = 0" in flow
             (root/"bad.mlir").write_text(flow.replace("target_port = 0", "target_port = 99", 1))

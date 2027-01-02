@@ -64,7 +64,7 @@ def main():
     assert plan["native_blocks"] == (8 if paged else 0), plan
     assert plan["physical_weight_buffers"] == 2 and plan["max_cycle"] > 0, plan
     assert image.count(b"NMX2") >= max(1, plan["native_blocks"])
-    assert b"NVX1" in image
+    assert b"NVX3" in image
 
 
 if __name__ == "__main__":

@@ -242,7 +242,7 @@ Tensor lowerSingleTokenHc(const std::string &name, const std::vector<Tensor> &ar
   out.shape=post?residual.shape:V{1,hidden};
   return out;
 }
-// A public tensor is token-major, while a feature-major NVX1 reduction
+// A public tensor is token-major, while a feature-major NVX3 reduction
 // writes one word per feature. Keep all internal users on the original
 // words until a consumer or public return requires token-major input.
 Tensor publicTokenRows(const std::string &tag,const Tensor &value) {

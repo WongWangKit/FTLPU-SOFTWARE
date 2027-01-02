@@ -21,7 +21,7 @@ void placeIndependentGroups() {
         if (!attr || integer(op,"frames")!=1)
             throw std::runtime_error("NVX3 requires homogeneous pipelined frames");
         auto arr=attr.asArrayRef();
-        auto image=ftlpu::decode_vxm_program_image(std::vector<uint32_t>(arr.begin(),arr.end()));
+        auto image=ftlpu::decode_vxm_candidate(std::vector<uint32_t>(arr.begin(),arr.end()));
         if (image.second!=1 || image.first.runs.size()!=1 || image.first.runs.front().start ||
             image.first.runs.front().per_token) throw std::runtime_error("invalid VXM candidate");
         calendar.frames.push_back({cycle,image.first.runs.front().command});

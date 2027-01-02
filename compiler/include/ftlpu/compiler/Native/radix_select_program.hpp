@@ -893,7 +893,7 @@ template <class Device> struct RadixRun {
   }
 
   std::uint64_t compare_range(U low, U high) {
-    // Top-1 returns integer bits 0 or 1. The same predicate in an NVX1
+    // Top-1 returns integer bits 0 or 1. The same predicate in an NVX3
     // FP32 chain is clamp(score - threshold, 0, denorm_min), reversing
     // operands for less-than. A zero sign is normalized by Max.
     // Avoid infinity minus itself. At the outer endpoint the predicate

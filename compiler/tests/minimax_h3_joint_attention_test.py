@@ -314,10 +314,10 @@ def main():
             if args.endpoint=="context" and lanes!=target["topology"]["lanes_per_tile"]:
                 raise ValueError("expected native MXM execution of QK and PV")
             from native_icu_export_check import check_native_exports
-            required={"NVX1","NMX2"} if args.endpoint=="context" else {"NVX1"}
+            required={"NVX3","NMX2"} if args.endpoint=="context" else {"NVX3"}
             report["native_images"]=check_native_exports(out/"actual.runtime.ftlpu",
                                                          out/"runtime_icu_programs",required)
-            report["hardware_reference"]="native NMX2/NVX1, BF16 bit-exact"
+            report["hardware_reference"]="native NMX2/NVX3, BF16 bit-exact"
         elif args.endpoint!="rope":
             narrow["context"]=bf16(context(narrow["q"],narrow["k"],narrow["v"],word,True,lanes=lanes))
         if args.endpoint=="output":

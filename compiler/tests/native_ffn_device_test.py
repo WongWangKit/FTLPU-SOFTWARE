@@ -93,7 +93,7 @@ def compile_case(args, work, spec, strategy, bank, error=None):
         return
     subprocess.run(cmd, check=True)
     data = binary.read_bytes()
-    assert b"NMX2" in data and b"NVX1" in data
+    assert b"NMX2" in data and b"NVX3" in data
     return binary
 
 
@@ -124,13 +124,13 @@ def check_linear(args, work):
     subprocess.run([args.compile, "--input-stage", "kernel", "--input", source,
                     "--output", binary, "--target-config", args.target_config,
                     "--verify-icu-issues"], check=True)
-    assert b"NVX1" in binary.read_bytes()
+    assert b"NVX3" in binary.read_bytes()
     subprocess.run([args.runner, binary, work / "inputs.txt", work / "linear"], check=True)
     check(work / "linear.0.bin", expected, "bf16")
 
 
 def check_resident_runs(args, work):
-    """Observe real NMX2 load/compute overlap and repeated NVX1 outputs."""
+    """Observe real NMX2 load/compute overlap and repeated NVX3 outputs."""
     spec = (32, 64, 128, 64, "i8", "bf16", "bf16", (0.03125, 0.0625, 0.125))
     expected = fixture(work, *spec)
     binary = compile_case(args, work, spec, "fused", 1)

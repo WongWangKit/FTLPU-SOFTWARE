@@ -93,7 +93,7 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
   }
   mlir::NamedAttrList attr(policies);
   attr.set("ftlpu.sxm_wide",mlir::BoolAttr::get(&context,true));
-  // Even a single key word has independent SXM and NVX1 stores.
+  // Even a single key word has independent SXM and NVX3 stores.
   // A MEM-only QCTL image cannot represent their synchronization.
   if (target.icu_memory().common_barrier_encoding_version==1 &&
       target.icu_memory().common_barrier_capacity>0)
@@ -316,7 +316,7 @@ Tensor lowerWideBf16Attention(const std::string &name,Tensor q,Tensor k,Tensor v
       const bool keyMajor=(count==1 || fullWave) && bankRows>=word &&
           (flash || kt*8<=scoreWords);
       if (flash && (!keyMajor || columnFlash))
-        throw std::runtime_error("wide Flash needs key-major NVX1 words and resident row statistics");
+        throw std::runtime_error("wide Flash needs key-major NVX3 words and resident row statistics");
       if(ahead && keyMajor && first==heads-trailing)
         for(I j=first;j<heads;++j) {
           auto label=prefix+".h"+std::to_string(j)+".q0.qk0";

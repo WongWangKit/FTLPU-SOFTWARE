@@ -66,7 +66,7 @@ try {
     require(report.fits(), "native program exceeds target capacity");
     const auto images = prepare_program_images(executable, 0);
     require(images.size() == 2 && images.back().descriptor.storage == ProgramStorage::NativeVxm,
-            "expected separate MEM and NVX1 storage");
+            "expected separate MEM and NVX3 storage");
     auto bad = executable;
     bad.hardware.icu_mem_imem_depth = 1;
     bool rejected = false;

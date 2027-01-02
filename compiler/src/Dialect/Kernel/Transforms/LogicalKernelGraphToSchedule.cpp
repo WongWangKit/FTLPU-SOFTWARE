@@ -4162,7 +4162,7 @@ static mlir::OwningOpRef<mlir::ModuleOp> lowerConnectedDecoderGraph(
   if (hasVectorWork) {
     if ((streamVxm && !streamVxm.getValue()) || (boundaryRne && !boundaryRne.getValue()) ||
         (spillRne && spillRne.getValue()))
-      throw std::runtime_error("NVX1 requires output_each and explicit BF16 RNE boundaries, not RNE spills");
+      throw std::runtime_error("NVX3 requires output_each and explicit BF16 RNE boundaries, not RNE spills");
     streamVxm=boundaryRne=mlir::BoolAttr::get(&context,true);
     policies.set("ftlpu.vector_bf16_rne_spill",mlir::BoolAttr::get(&context,false));
     if (!fp32Ingress) policies.set("ftlpu.vector_fp32_ingress",streamVxm);

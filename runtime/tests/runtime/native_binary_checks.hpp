@@ -26,7 +26,7 @@ inline int verify_kernel(int argc, char** argv, Check check) try
         } else {
             auto [vxm, rows] = decode_vxm_program_image(image.words);
             if (encode_vxm_program_image(vxm, rows) != image.words)
-                throw std::runtime_error("NVX1 image failed round trip");
+                throw std::runtime_error("NVX3 image failed round trip");
             for (const auto& run : vxm.runs) {
                 validate_vxm_command(run.command);
                 vector = true;
@@ -34,7 +34,7 @@ inline int verify_kernel(int argc, char** argv, Check check) try
         }
     }
     if (!compute || !load || !backend) throw std::runtime_error("incomplete NMX2 projection");
-    if (check == Check::Vector && !vector) throw std::runtime_error("missing NVX1 SwiGLU");
+    if (check == Check::Vector && !vector) throw std::runtime_error("missing NVX3 SwiGLU");
     if (check == Check::Quantized && !parameter) throw std::runtime_error("missing INT8 parameter load");
     if (check == Check::BFloat16 && parameter) throw std::runtime_error("direct BF16 used quantization");
     const auto images = rt::prepare_program_images(program, 0);

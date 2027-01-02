@@ -19,7 +19,7 @@ def check(args, rows, columns, dtype):
     drain = f"tensor<{rows*columns//32}x32x{dtype}>"
     # The two multiplies exercise planar ingress and drain with an FP32
     # intermediate. Both factors are exact powers of two.
-    # Single-word rows need no view. Keep this case to exercise NVX1
+    # Single-word rows need no view. Keep this case to exercise NVX3
     # region selection for two consecutive immediate operations.
     reshape = columns != 32
     before = f"%v = ftlpu.kernel.reshape %a : ({wide}) -> {view}" if reshape else ""
@@ -46,7 +46,7 @@ def check(args, rows, columns, dtype):
                     "--verify-icu-issues", "--output", "test.ftlpu"], cwd=directory, check=True)
     schedule = (directory / "decoder_layer.schedule.mlir").read_text()
     assert "ftlpu.schedule.native_vxm_frames " in schedule
-    assert b"NVX1" in (directory / "test.ftlpu").read_bytes()
+    assert b"NVX3" in (directory / "test.ftlpu").read_bytes()
     env = {k: v for k, v in os.environ.items() if not k.startswith("FTLPU_")}
     env["FTLPU_FILE_RUNNER_MODEL_SESSION"] = "1"
     subprocess.run([args.runner.resolve(), "test.ftlpu", "inputs.txt", "actual", "runtime.pipeline.csv"],

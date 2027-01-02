@@ -10,7 +10,7 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
                       const std::vector<PointwiseStep> &tail) {
   const bool resident=policies.get("ftlpu.vxm_output_each") &&
       policies.get("ftlpu.vxm_rne_boundaries");
-  // NVX1 holds the head LHS in Original for the full lifetime of this
+  // NVX3 holds the head LHS in Original for the full lifetime of this
   // frame. Keep only non-reducing FP32 ALUs with a real Original operand.
   // Preserve the serial fallback if the head would swap or alias operands.
   const auto basic=[](llvm::StringRef op) {
@@ -27,7 +27,7 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
     // Exp must reach a LUT in Q1. Split before its input scale to keep
     // both outputs in FP32 and keep the expensive LUT at a frame tail.
     // Fold the sign flip into the immediately following FP32 scale.
-    // NVX1 negation is a sign-bit toggle and multiplication uses sign XOR.
+    // NVX3 negation is a sign-bit toggle and multiplication uses sign XOR.
     // Keep the multiply (including its rounding) and LUT in the same order.
     if(tail[1].kind=="negate" && tail[1].rhs==ChainRhs::Immediate) {
       auto prefix=pointwiseChain(name+".prefix",a,b,kind,immediate,value,dtype,false,{tail[0]});
@@ -42,7 +42,7 @@ Tensor pointwiseChain(const std::string &name,Tensor a,Tensor b,const std::strin
   const bool inlineOriginal=originalFrame && tail.size()<=3 &&
       llvm::all_of(tail,[&](const PointwiseStep &s){return basic(s.kind);});
   // Original is the logical LHS, even if a subsequent frame commutes its
-  // inputs to fit the SR ports. NVX1 cannot select that LHS in a later
+  // inputs to fit the SR ports. NVX3 cannot select that LHS in a later
   // frame. Keep it live as an ordinary SSA operand across the split.
   const bool columnSeed=columnFlash && columnQK && streamValueProjection &&
       kind=="reciprocal" && immediate && llvm::any_of(tail,[](const auto &step){
@@ -168,7 +168,7 @@ Tensor planarAlu(const std::string &name,Tensor a,Tensor b,const std::string &ki
   }
   std::vector<PointwiseStep> steps;
   for (const auto &[opcode, number] : tail) steps.push_back({opcode,number});
-  // NVX1 has no multi-immediate clamp chain. Materialize each FP32
+  // NVX3 has no multi-immediate clamp chain. Materialize each FP32
   // intermediate in order without a BF16 conversion or host-side masking.
   if (policies.get("ftlpu.vxm_output_each") && !reduce && dtype=="f32" && !steps.empty() &&
       llvm::all_of(steps,[](const PointwiseStep &s) {

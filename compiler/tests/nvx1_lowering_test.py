@@ -37,7 +37,7 @@ def check(args, root):
     plan = (root / "saved.mlir").read_text(encoding="utf8")
     assert "ftlpu.plan.vxm_output_each" in plan and "ftlpu.plan.vxm_rne_boundaries" in plan
     run(*base, "--input-plan", "saved.mlir", "--output", "native.ftlpu")
-    assert b"NVX1" in (root / "native.ftlpu").read_bytes()
+    assert b"NVX3" in (root / "native.ftlpu").read_bytes()
     schedule = (root / "decoder_layer.schedule.mlir").read_text(encoding="utf8")
     assert "ftlpu.schedule.native_vxm_frames " in schedule and "ftlpu.schedule.vxm " not in schedule
     for policy, error in (("vxm_output_each", "VXM repeat output policy changed"),
@@ -47,7 +47,7 @@ def check(args, root):
         run(*base, "--input-plan", "stale.mlir", "--output", "invalid.ftlpu", reject=error)
         disabled = source.replace("module {", "module attributes {ftlpu." + policy + "=false} {", 1)
         (root / "kernel.mlir").write_text(disabled, encoding="utf8")
-        run(*base, "--emit-plan", "--output", "invalid.mlir", reject="NVX1 requires")
+        run(*base, "--emit-plan", "--output", "invalid.mlir", reject="NVX3 requires")
         (root / "kernel.mlir").write_text(source, encoding="utf8")
     for name in ("command_vxm.mlir", "command_bf16.mlir"):
         run(args.opt.resolve(), "--input", Path(__file__).resolve().parent / "Inputs" / name,

@@ -17,7 +17,7 @@ def attention_reference(inputs, out, config, word):
     if manifest.exists():
         with manifest.open(encoding="utf-8-sig", newline="") as stream:
             formats = {row["format"] for row in csv.DictReader(stream)}
-        if {"NMX2", "NVX1"} <= formats:
+        if {"NMX2", "NVX3"} <= formats:
             return native_context(*inputs, word, config["topology"]["lanes_per_tile"])
     return context(*inputs, word, True)
 

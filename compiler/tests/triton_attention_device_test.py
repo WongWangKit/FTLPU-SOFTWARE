@@ -171,7 +171,7 @@ def test(args, root, name):
     assert plan.read_text().count("triton_tile =") == 3
     run(work, "compile", [*common, *select, "--verify-icu-issues", "--output", image], hit)
     binary = image.read_bytes()
-    assert b"NMX2" in binary and b"NVX1" in binary
+    assert b"NMX2" in binary and b"NVX3" in binary
     replay = work / "replay.ftlpu"
     run(work, "replay", [*common, *select, "--input-plan", plan, "--output", replay])
     assert binary == replay.read_bytes()

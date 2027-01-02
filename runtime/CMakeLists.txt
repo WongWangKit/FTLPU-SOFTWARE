@@ -219,9 +219,9 @@ target_link_libraries(binary_barrier_test PRIVATE ftlpu_software)
 add_test(NAME binary_barrier_test COMMAND $<TARGET_FILE:binary_barrier_test>)
 
 if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
-    add_executable(nvx2_overlap_test tests/runtime/nvx2_overlap_test.cpp)
-    target_link_libraries(nvx2_overlap_test PRIVATE ftlpu_software)
-    add_test(NAME nvx2_overlap_test COMMAND $<TARGET_FILE:nvx2_overlap_test>)
+    add_executable(nvx3_overlap_test tests/runtime/nvx3_overlap_test.cpp)
+    target_link_libraries(nvx3_overlap_test PRIVATE ftlpu_software)
+    add_test(NAME nvx3_overlap_test COMMAND $<TARGET_FILE:nvx3_overlap_test>)
 endif()
 
 add_executable(native_compute_image_test tests/runtime/native_compute_image_test.cpp)

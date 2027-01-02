@@ -34,7 +34,7 @@ def run_case(args, work, width, weight, intermediate, output):
         subprocess.run([*command, "--input-plan", plan, "--output", binary,
                         "--verify-icu-issues", "--emit-operator-map"], check=True)
         image = binary.read_bytes()
-        assert b"NMX2" in image and b"NVX1" in image
+        assert b"NMX2" in image and b"NVX3" in image
         if strategy == "auto":
             one = work / "one.ftlpu"
             subprocess.run([*command, "--output", one], check=True)

@@ -428,11 +428,11 @@ def run_case(args, intermediate, h=32, tokens=5):
         binary = work / "moe.ftlpu"
         # Router, East Gate/Up and West Down must all be native images.
         program = binary.read_bytes()
-        pages = program.count(b"NVX1")
+        pages = program.count(b"NVX3")
         assert pages >= (intermediate + 255) // 256
         if h == 32:
             assert pages == (intermediate + 255) // 256
-        assert program.count(b"NMX2") == 3 * pages and program.count(b"NVX1") == pages
+        assert program.count(b"NMX2") == 3 * pages and program.count(b"NVX3") == pages
         subprocess.run([args.runner, binary, work / "operands.bf16", work], check=True)
         compare(work / "reference.npz", work)
         tasks = rows(work / "tasks.csv")

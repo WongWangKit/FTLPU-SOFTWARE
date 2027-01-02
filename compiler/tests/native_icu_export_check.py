@@ -64,50 +64,35 @@ def _check_mxm_runs(raw, unit, runs):
         raise ValueError(f"NMX2 unit {unit}: unexpected trailing words")
 
 
-def _check_column_runs(raw, rows, runs, directory):
-    """Rebuild each variable-width NVX2 record from the two decoded CSVs."""
-    columns = {}
-    with (directory / "vxm_columns.csv").open(newline="") as f:
-        for col in csv.DictReader(f):
-            columns.setdefault(int(col["pc"]), []).append(col)
-    sources = {"None": 0, "Stream": 1, "Column": 2, "Immediate": 3}
-    formats = {"FP32": 0, "BF16": 1}
+def _check_nvx3(raw, rows, runs):
     offset = 3
-    for pc, run in enumerate(runs):
-        active = columns.pop(pc, [])
-        if (not active or run["isa"] != "NVX2" or int(run["pc"]) != pc
-                or int(run["task_rows"]) != rows or int(run["word_offset"]) != offset):
-            raise ValueError(f"invalid NVX2 record at PC {pc}")
-        indices = [int(col["column"]) for col in active]
-        mask = int(run["active_mask"])
-        if indices != [i for i in range(16) if mask & (1 << i)] or mask >> 16:
-            raise ValueError(f"invalid NVX2 active columns at PC {pc}")
-        first = int(active[0]["first_column"])
-        packet = [int(run["accept_cycle"]), 2 | int(run["per_token"]), int(run["repeat"]),
-                  int(run["interval"]), first, mask]
-        for col in active:
-            if (int(col["word_offset"]) != offset + len(packet) or int(col["first_column"]) != first
-                    or any(col[k] != run[k] for k in ("accept_cycle", "repeat", "interval"))):
-                raise ValueError(f"inconsistent NVX2 column offset or timing at PC {pc}")
-            control = (int(col["op_code"]) | (formats[col["output_format"]] << 4)
-                       | (int(col["emit"]) << 5) | (int(col["output_pair"]) << 6)
-                       | (int(col["issue_offset"]) << 9))
-            wire, immediates = 0, []
-            for operand, shift in (("lhs_", 0), ("rhs_", 14)):
-                if int(col[operand + "delay"]):
-                    raise ValueError("unsupported NVX2 input delay")
-                source = col[operand + "source"]
-                wire |= (sources[source] | (int(col[operand + "index"]) << 2)
-                         | (formats[col[operand + "format"]] << 6)) << shift
-                if source == "Immediate":
-                    immediates.append(int(col[operand + "bits"]))
-            packet.extend([control, wire, *immediates])
-        if (int(run["word_count"]) != len(packet) or
-                struct.pack(f"<{len(packet)}I", *packet) != raw[4*offset:4*(offset + len(packet))]):
-            raise ValueError(f"NVX2 payload differs from linked image at PC {pc}")
-        offset += len(packet)
-    if columns or 4 * offset != len(raw):
-        raise ValueError("unconsumed NVX2 columns or image words")
+    for i, run in enumerate(runs):
+        assert int(run["pc"]) == i and int(run["task_rows"]) == rows and run["isa"] == "NVX3"
+        start, header = struct.unpack_from("<II", raw, offset * 4)
+        assert start == int(run["accept_cycle"])
+        if header >> 31:
+            _, _, flags, low, high, *immediate = struct.unpack_from("<13I", raw, offset*4)
+            assert int(run["global"]) == flags & 32767
+            assert int(run["phase"]) == flags >> 19 and int(run["flags"]) == (flags >> 16) & 7
+            assert int(run["per_token"]) == (header >> 30) & 1
+            assert int(run["repeat"]) == header & 1023 and int(run["interval"]) == (header >> 10) & 255
+            assert int(run["immediate_mask"]) == (header >> 22) & 255
+            active = int(run["active_mask"])
+            length = 2 << ((flags >> 12) & 3)
+            for q in range(8):
+                assert immediate[q] == int(run[f"immediate{q}"])
+                enabled = (header >> (18 + q//2)) & 1
+                assert enabled == (active >> q) & 1
+                slot = ((low, high)[q//4] >> (8*(q%4))) & 255
+                op, mux = slot & 15, slot >> 4
+                assert op <= 9 and (op <= 5 or q%4 == (1 if op == 6 else 3))
+                word = (38 if op == 9 else op - int(op >= 7)) | (mux << (3 if q%2 or q%length == 0 else 5))
+                assert word == int(run[f"Q{q}"]) and (enabled or not slot)
+            offset += 13
+        else:
+            assert int(run["word_offset"]) == offset and int(run["word_count"]) >= 2
+            offset += int(run["word_count"])
+    assert 4*offset == len(raw)
 
 
 def check_native_exports(binary, directory, required, *, task=None):
@@ -127,14 +112,12 @@ def check_native_exports(binary, directory, required, *, task=None):
         assert (kind, unit) not in seen
         seen.add((kind, unit))
         raw = (directory / store["file"]).read_bytes()
-        # The runtime serializes both VXM encodings in the same store kind.
-        columns = kind == "NVX1" and raw[:4] == b"NVX2"
-        assert columns or raw[:4] == kind.encode("ascii")
-        payloads.add("NVX2" if columns else kind)
+        assert kind in {"NVX3", "NMX2"} and raw[:4] == kind.encode("ascii")
+        payloads.add(kind)
         size = int(store["words"])
         assert len(raw) == int(store["bytes"]) == 4 * size
         # The v43 record starts with kind, physical unit and payload word count.
-        header = struct.pack("<III", {"NMX2": 1, "NVX1": 2}[kind], unit, size)
+        header = struct.pack("<III", {"NMX2": 1, "NVX3": 2}[kind], unit, size)
         assert header + raw in source, (binary, store)
         path = directory / store["runs_file"]
         if kind == "NMX2":
@@ -155,17 +138,7 @@ def check_native_exports(binary, directory, required, *, task=None):
             count &= 0x7fffffff
             vxm_count += count
             assert count == len(runs)
-            if columns:
-                _check_column_runs(raw, rows, runs, directory)
-                continue
-            if compact:
-                raw = expand_vxm_templates(raw)
-                size = len(raw) // 4
-            assert size == 3 + 25 * count
-            for i, run in enumerate(runs):
-                assert int(run["pc"]) == i and int(run["task_rows"]) == rows
-                fields = tuple(int(v) for k, v in run.items() if k not in {"pc", "task_rows"})
-                assert fields == struct.unpack_from("<25I", raw, 12 + 100 * i)
+            _check_nvx3(expand_vxm_templates(raw) if compact else raw, rows, runs)
     assert required <= payloads, payloads
     if any(mxm_files.values()):
         raise ValueError("NMX2 CSV contains a unit without a corresponding image")
@@ -176,12 +149,12 @@ def check_native_exports(binary, directory, required, *, task=None):
 
 
 def expand_vxm_templates(raw):
-    """Independently reconstruct logical commands from physical NVX1 words."""
+    """Independently reconstruct logical commands from physical NVX3 words."""
     magic, rows, marked, k = struct.unpack_from("<4I", raw)
     n = marked & 0x7fffffff
-    if magic != 0x3158564e or not marked >> 31 or not (1 <= k <= n <= 4096 and 1 <= rows <= 32):
-        raise ValueError("NVX1 dictionary header")
-    cursor = 16 + k*96
+    if magic != 0x3358564e or not marked >> 31 or not (1 <= k <= n <= 4096 and 1 <= rows <= 32):
+        raise ValueError("NVX3 dictionary header")
+    cursor = 16 + k*48
     result = bytearray(struct.pack("<III", magic, rows, n))
     seen, last = 0, -1
     while seen < n:
@@ -189,21 +162,21 @@ def expand_vxm_templates(raw):
         cursor += 8
         index, count = tag & 4095, (tag >> 12) + 1
         if index >= k or seen + count > n or start <= last:
-            raise ValueError("NVX1 template call")
+            raise ValueError("NVX3 template call")
         period = 0
         if count > 1:
             period, = struct.unpack_from("<I", raw, cursor)
             cursor += 4
             if not period:
-                raise ValueError("NVX1 outer period")
-        payload = raw[16+96*index:16+96*(index+1)]
+                raise ValueError("NVX3 outer period")
+        payload = raw[16+48*index:16+48*(index+1)]
         for j in range(count):
             last = start + j*period
             result.extend(struct.pack("<I", last))
             result.extend(payload)
         seen += count
     if cursor != len(raw):
-        raise ValueError("trailing NVX1 words")
+        raise ValueError("trailing NVX3 words")
     return bytes(result)
 
 

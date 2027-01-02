@@ -114,7 +114,7 @@ auto packQuadProbabilities=[&]() {
     mlir::DenseI32ArrayAttr bits;
     try {
       ftlpu::validate_vxm_columns(plan,word,1);
-      const auto raw=ftlpu::encode_vxm_program_image(image);
+      const auto raw=ftlpu::encode_vxm_candidate(image);
       bits=s.b.getDenseI32ArrayAttr(llvm::ArrayRef<int32_t>(
           reinterpret_cast<const int32_t*>(raw.data()),raw.size()));
     } catch(const std::invalid_argument &) {return false;}

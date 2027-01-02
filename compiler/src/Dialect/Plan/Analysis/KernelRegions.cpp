@@ -598,7 +598,7 @@ KernelRegions chooseConnectedRegions(mlir::func::FuncOp function, kernel::Decode
     if(!isPointwise(producer)) continue;
     I from=groupOf.lookup(producer.getOperation()),to=groupOf.lookup(&operation);
     if(from==to || groups[to].size()!=1) continue;
-    // An imported unary suffix may share an NVX1 frame only in a
+    // An imported unary suffix may share an NVX3 frame only in a
     // supported secondary slot. Keep general arithmetic, especially a
     // narrowing result, in its own region before allocating planar words.
     const bool lutSuffix = native::lutSuffix(unary.getKind()) && native::basicVxm(producer.getKind());
@@ -1012,7 +1012,7 @@ static ArrayAttr depthwiseResources(Function f,const target::LPUTargetModel &mod
                 b.getNamedAttr("words",b.getI64IntegerAttr(rows))}));
         };
         if (distributed || !bf16)
-            throw std::runtime_error("NVX1 Conv1D requires planar BF16");
+            throw std::runtime_error("NVX3 Conv1D requires planar BF16");
         add("input_allocations","fp16_pair_planar","both",2,words);
         add("weight_allocations","fp16_depthwise_kernel4","both",8,weightWords);
         add("result_allocations","fp16_pair_planar","both",2,words);

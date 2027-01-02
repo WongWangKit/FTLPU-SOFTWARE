@@ -96,7 +96,7 @@ def chunk32(g, rng, s, word, lanes):
 
 
 def chunk_reference(q, key, value, decay, beta, state):
-    # All dot products have the same ordered K recurrence as NVX1.
+    # All dot products have the same ordered K recurrence as NVX3.
     def dot(a, b):
         return np.add.accumulate(a[:, :, None]*b[None, :, :], axis=1)[:, -1]
 
@@ -230,7 +230,7 @@ def run(args, out):
             out, timing['output_ready_cycle'], target['throughput']['mxms_per_hemisphere'],
             word*word, {args.case: macs}, vxm_slots=target['vxm']['alus'])
         assert check_native_exports(out/'actual.runtime.ftlpu', out/'runtime_icu_programs',
-                                    {'NVX1', 'NMX2'} if macs else {'NVX1'})
+                                    {'NVX3', 'NMX2'} if macs else {'NVX3'})
         for i, expected in enumerate(refs):
             if args.case in ('attention', 'gqa'):
                 # Use the existing dense_attention_core_test relative L2 limit.

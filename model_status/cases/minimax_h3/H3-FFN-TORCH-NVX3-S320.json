@@ -4,25 +4,25 @@
   "tracking": {
     "owner": "Codex",
     "stage": "数值验证",
-    "updated": "2027-01-01",
-    "blocker": "相对本轮 PyTorch W8 仍有 2,292 项超阈值，迁移前后一致。",
+    "updated": "2027-01-02",
+    "blocker": "相对冻结的 PyTorch W8 参考仍有 2,292 项超阈值，迁移前后一致。",
     "next_action": "分离 W8 量化与原生归约误差。先约束末段部分和写回及换页，再评估并行合并。",
     "reviewer": "",
-    "software": "codex/vxm-groups 8cf3ae5（main 903e9d3）。实跑时未提交，编译器 cc8f2523d476，修复后重编同包。",
-    "cmodel": "codex/vxm-groups 8d19f21（main 48b587c），MAX ab2cd9ebc585，runner 2800c1ccad2e",
-    "evidence": "results/minimax_h3_fl2va_lpu_max/nvx3_s320/ffn/comparison.json",
-    "icu": "results/minimax_h3_fl2va_lpu_max/nvx3_s320/ffn/NVX3/task0/runtime_icu_programs/index.csv",
-    "command": "python -B compiler/tests/h3_groups_test.py --stage audit --case ffn --reference tmp/ff-ref/native_order_w8.f32 --base tmp/ff --out tmp/ff3 --build build --target-config ../../../FTLPU-CMODEL/out/vg/config/ftlpu-max.json （全流程见 compiler/docs/vxm-groups.zh-CN.md）",
+    "software": "codex/nvx3-only 3e0f12858038 + 实跑时未提交改动",
+    "cmodel": "codex/nvx3-only 8d19f211f7d8 + 实跑时未提交改动",
+    "evidence": "results/nvx3-only/after/ff-final/comparison.json",
+    "icu": "results/nvx3-only/after/ff-final/device/actual/task0/runtime_icu_programs/index.csv",
+    "command": "python -B compiler/tests/h3_groups_test.py --stage audit --case ffn --reference ../vg/tmp/ff-ref/native_order_w8.f32 --base ../vg/tmp/ff --baseline-actual results/nvx3-only/before/ff/device/actual --out results/nvx3-only/after/ff-final --build build-max --target-config ../../../FTLPU-CMODEL/out/n3/config/ftlpu-max.json",
     "mac": "54.87081% / 96.41454%"
   },
   "data": {
     "id": "H3-FFN-TORCH-NVX3-S320",
     "model": "MiniMax H3",
-    "scope": "PyTorch → MAX 实验分组程序 · DiT 第 0 层 FFN 全宽",
+    "scope": "PyTorch 绑定图重放 → DiT 第 0 层全宽 FFN",
     "shape": "BF16 [320,5376] → 28672 → 14336 → BF16 [320,5376]",
     "target": "LPU-MAX FIFO · NVX3 · FLAT · 4 MXM · 16 ALU + 8 SFU",
     "precision": "W1 独立双半 W8，W2 连续 W8，直接 Sigmoid，BF16 边界，FP32 累加",
-    "result": "与 NVX2 的 1,720,320 项逐位相同，匹配独立 W8 原生顺序。PyTorch W8 超差 2,292 项。",
+    "result": "与 NVX2 的 1,720,320 项逐位相同，匹配独立 W8 原生顺序。相对冻结的 PyTorch W8 参考仍有 2,292 项超阈值，迁移前后一致。",
     "error": 0.0002404888438885945,
     "cosine": null,
     "cycles": 329198,
@@ -31,9 +31,9 @@
     "timing": "含外存 / 净 329,198 / 187,351 拍，4 MXM 55.77191% / 97.99788%，24 VXM 1.48239% / 2.60474%，其中 16 ALU 1.67680% / 2.94634%，8 SFU 1.09357% / 1.92153%，有效 MAC 54.87081% / 96.41454%。初装 13,189，纯等页 128,658，诊断回读另计 15,440 拍。",
     "container_kib": null,
     "host_ops": 0,
-    "progress": "公共 PyTorch 绑定图与 C++ 排程，单任务。两种 Plan、独立 Stream 重放通过。NVX2 → NVX3 总拍 329,158 → 329,198，净拍 187,331 → 187,351，VXM 指令 71 → 56。",
+    "progress": "冻结的公共绑定图经 C++ 编译，单任务。保存与重新规划两种 Plan 的独立 Stream 重放通过。NVX2 → NVX3 总拍 329,158 → 329,198，净拍 187,331 → 187,351，VXM 指令 71 → 56。",
     "todo": "分离 W8 量化与原生归约误差。先约束末段部分和写回及换页，再评估并行合并。",
-    "review": "本机 PyTorch W8 相对 L2 0.02405%，最大绝对误差 32。atol=2e-5、rtol=0.008 下存在超差，未验收框架精度。",
+    "review": "PyTorch W8 相对 L2 0.02405%，最大绝对误差 32。atol=2e-5、rtol=0.008 下存在超差，框架精度未通过。",
     "detail": "输出 f4808a18f705，实际镜像 f7519539c7ec，包 7a0d4a3e57d1，VXM 271/6144 字。",
     "pipeline": "打开实测流水",
     "segments": "实际 ICU 程序索引",
@@ -57,25 +57,25 @@
     "error": {
       "format": "0.0000%",
       "comment": [
-        "相对本轮 PyTorch W8 的 L2。原生参考按位匹配。",
+        "相对冻结 PyTorch W8 参考的 L2。原生参考按位匹配。",
         "Codex"
       ]
     },
     "pipeline": {
-      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/nvx3_s320/ffn/NVX3/pipeline.html",
+      "url": "FTLPU-SOFTWARE/results/nvx3-only/after/ff-final/device/actual/pipeline.html",
       "comment": [
         "runtime.pipeline.csv SHA-256 920ceac23bda1b0be217ad920cacca76996225f7f8a474848691692f043e7aa8",
         "Codex"
       ]
     },
     "segments": {
-      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/nvx3_s320/ffn/NVX3/task0/runtime_icu_programs/index.csv"
+      "url": "FTLPU-SOFTWARE/results/nvx3-only/after/ff-final/device/actual/task0/runtime_icu_programs/index.csv"
     },
     "step2": {
-      "url": "FTLPU-SOFTWARE/results/minimax_h3_fl2va_lpu_max/nvx3_s320/ffn/comparison.json"
+      "url": "FTLPU-SOFTWARE/results/nvx3-only/after/ff-final/comparison.json"
     },
     "step3": {
-      "url": "FTLPU-SOFTWARE/model_status/reviews/h3-nvx3-s320.md"
+      "url": "FTLPU-SOFTWARE/model_status/reviews/nvx3-only.md"
     }
   }
 }

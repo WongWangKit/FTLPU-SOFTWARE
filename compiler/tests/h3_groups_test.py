@@ -17,6 +17,7 @@ from frontend_stage_replay_test import artifacts, compile_tasks, digest
 
 # Frozen S320 native reference from the independent attention audit.
 ATTENTION_SHA = "9be110ae6aa3b4f6c976ae491e07d4deb024f91fc00e4061c21be0411ecc5afb"
+NVX3_SHA = "3b2eb8837bc1461c6097e3daa4608138ed2e91098d1fc9296367483dd06d2c0e"
 TARGET_SHA = "ab2cd9ebc585dac6af0095de097b3166f60c55eb89e6db6b2f75cc21ad9dcd73"
 SUFFIX = ".exe" if os.name == "nt" else ""
 
@@ -36,7 +37,7 @@ def compile_groups(args):
     kernel = args.base / "bundle/bound.kernel.mlir"
     source = json.loads((args.base / "compile.json").read_bytes())
     if (source["bound_kernel"] != digest(kernel) or source["target"] != TARGET_SHA or
-            digest(args.target_config) != TARGET_SHA):
+            digest(args.target_config) != NVX3_SHA):
         raise ValueError("unexpected public Kernel or hardware")
     settings = dict(target_config=args.target_config, icu_compression="raw-macro",
                     sxm_architecture="fifo", mxm_execution="ws")
@@ -102,13 +103,19 @@ def execute(args):
         subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
 
 
+def actual_dir(args, case, grouped):
+    if not grouped and args.baseline_actual:
+        return args.baseline_actual
+    return case / "device/actual"
+
+
 def measure(args, case, grouped):
     ffn = args.case == "ffn"
     device = case / "device"
     report = json.loads((case / "compile.json").read_bytes())
     if any(report[k] != v for k, v in artifacts(device).items()):
         raise ValueError("device artifacts differ from compilation")
-    actual = device / "actual"
+    actual = actual_dir(args, case, grouped)
     done, = (s for s in (actual / "execution.log").read_text(encoding="utf-8-sig").splitlines()
              if s.startswith("completed task "))
     if not done.startswith("completed task 0 ") or not {"host_operations=0", "device_copies=0"} <= set(done.split()):
@@ -198,11 +205,12 @@ def audit(args):
     groups = measure(args, args.out, True)
     if base["arithmetic"] != groups["arithmetic"]:
         raise ValueError("arithmetic operation counts changed")
-    if any(base[k] != groups[k] for k in ("target", "kernel", "plan")):
+    if (base["target"] != TARGET_SHA or groups["target"] != NVX3_SHA or
+            any(base[k] != groups[k] for k in ("kernel", "plan"))):
         raise ValueError("target or logical graph changed")
-    def output(case):
-        return np.fromfile(case / "device/actual/output0.bin", "<u2" if args.case == "ffn" else "<u4")
-    count = int(np.count_nonzero(output(args.base) != output(args.out)))
+    def output(case, grouped):
+        return np.fromfile(actual_dir(args, case, grouped) / "output0.bin", "<u2" if args.case == "ffn" else "<u4")
+    count = int(np.count_nonzero(output(args.base, False) != output(args.out, True)))
     save(args.out / "comparison.json", dict(before=base, after=groups, bitwise_differences=count))
     if count or any(r["native_mismatches"] != 0 for r in (base, groups)):
         raise ValueError(f"native mismatch, NVX2 vs NVX3 differences {count}")
@@ -215,7 +223,7 @@ def audit(args):
             shutil.copy2(args.base / "bundle" / name, output_dir)
         for root, kind in ((args.base, "NVX2"), (args.out, "NVX3")):
             target = output_dir / kind
-            shutil.copytree(root / "device/actual", target)
+            shutil.copytree(actual_dir(args, root, kind == "NVX3"), target)
             shutil.copy2(root / "compile.json", target)
             for name in ("decoder_layer.schedule.mlir", "plan.mlir", "commands.jsonl", "task0.ftlpu",
                          "graph_plan.json", "tasks.json", "lowering_path.json"):
@@ -233,6 +241,7 @@ if __name__ == "__main__":
     for key in ("base", "out", "build", "target-config"):
         parser.add_argument("--"+key, required=True, type=lambda s: Path(s).resolve())
     parser.add_argument("--reference", type=lambda s: Path(s).resolve())
+    parser.add_argument("--baseline-actual", type=lambda s: Path(s).resolve())
     parser.add_argument("--archive", type=lambda s: Path(s).resolve())
     parser.add_argument("--case", choices=("ffn", "attention"), required=True)
     parser.add_argument("--stage", choices=("compile", "verify", "execute", "audit", "all"), default="all")

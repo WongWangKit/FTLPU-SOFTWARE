@@ -340,7 +340,7 @@ void append_expert_page(BinaryProgram &program, ExpertMacroTemplateDescriptor &d
         layout.vxm_output.column, layout.mem_ports.input_column(slice, StreamDirection::East));
   };
   // The maximum task reserves the command window. On each launch the
-  // RCU binds both NVX1 repeats and the matching MEM domains to valid_rows.
+  // RCU binds both NVX3 repeats and the matching MEM domains to valid_rows.
   // FP32 cast input from the mirror consumes two beats per live row.
   unsigned load = 64;
   if (carry) {

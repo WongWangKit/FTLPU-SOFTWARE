@@ -112,12 +112,12 @@ static void selectProjectionColumns(mlir::func::FuncOp function, Planner &planne
   if (local && (!aligned || !pipelined))
     throw std::runtime_error("local column reads require aligned pipelined inputs");
   if (pipelined && !columns)
-    throw std::runtime_error("pipelined columns require NVX2");
+    throw std::runtime_error("pipelined columns require NVX3");
   if (aligned && (!split || h.mxm_weight_buffers!=2))
     throw std::runtime_error("aligned W8 streams require split returns and two parameter banks");
   if (split && ((!pair && !planner.columnQK) || h.mxms_per_hemisphere!=2 ||
                 target.memory().banks_per_slice!=2 || h.mxm_result_streams!=4))
-    throw std::runtime_error("independent MXM returns require paired W1 or NVX2 Q/K, two banks and four-byte result ports");
+    throw std::runtime_error("independent MXM returns require paired W1 or NVX3 Q/K, two banks and four-byte result ports");
   if (overlap && !pair)
     throw std::runtime_error("column input overlap requires paired W1 and unit attribute");
   if (pair && !pipeline)

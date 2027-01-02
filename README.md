@@ -80,7 +80,7 @@ Kernel lowering. Keep multidimensional tiling, affine address analysis and
 paging in the compiler. Do not restore hardware 3D Loop encoders or CLI paths.
 
 The compiler accepts Kernel IR by default. The native compiler selects NMX2
-and NVX1 for supported projections and FFNs. See the
+and NVX3 for supported projections and FFNs. See the
 [frontend guide](tools/README.frontend.md) for direct Kernel generators,
 the PyTorch archive format and the supported graph subset.
 
@@ -118,7 +118,7 @@ overview navigation, and A/B cycle measurement cursors. See
 
 ## Build
 
-MEM/SXM use raw Macro streams. MXM/VXM use native NMX2/NVX1 images. See the [current ICU ISA](compiler/docs/icu_macro_isa.md) and
+MEM/SXM use raw Macro streams. MXM/VXM use native NMX2/NVX3 images. See the [current ICU ISA](compiler/docs/icu_macro_isa.md) and
 [Macro frontend guide](docs/macro_frontend_physical_model.zh-CN.md).
 
 By default CMake expects `FTLPU-CMODEL` to sit next to this repository:

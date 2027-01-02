@@ -1,6 +1,6 @@
 # ICU Macro ISA（当前实现）
 
-本文记录通用 Macro 机制。当前 LPU32 的 MXM 另走原生 [NMX2 二维描述符](../../docs/lpu32_mxm_2d.zh-CN.md)，VXM 使用 NVX1。SXM 的转置入口按目标选择。
+本文记录通用 Macro 机制。当前 LPU32 的 MXM 另走原生 [NMX2 二维描述符](../../docs/lpu32_mxm_2d.zh-CN.md)，VXM 统一使用 NVX3，旧版镜像须重编译。SXM 的转置入口按目标选择。
 
 ## 指令与队列
 
@@ -10,7 +10,7 @@
 | MXM Load / Compute / Parameter / Dequant / Backend | NMX2 | 32 bit | 每流 40 个上下文 |
 | SXM Transpose | MEM 缓冲模式使用原生单次或循环，FIFO 模式另支持 packed Macro | 96 bit | 原生循环独占队列 |
 | SXM Permute，与 Transpose 独立 | 原生单次或模旋转循环 | 96 bit | 原生循环独占队列 |
-| VXM | NVX1 逐条配置或镜像内模板调用 | 32 bit | resident controller |
+| VXM | NVX3 本地流、广播或独立组 | 32 bit | 分组 VXM |
 | C2C 与 common barrier | 原有传输/同步控制 | 96 bit | 不使用计算 Macro |
 
 已移除独立的 Repeat2D、MEM/MXM 2D/3D 短包及长包、MEM WRITE_READ_2D、
@@ -39,7 +39,7 @@ MEM 在最终重定位后可对相邻同模板的线性或二维地址序列合�
 
 在 MEM 缓冲模式下，SXM 的 T/P 队列分别发出 LocalTranspose 和 VectorRotate。一个循环在一个 96 位原生字内记录固定端口、内外层计数、内层间隔、外层周期以及可选的旋转步长和模数。外层每次重置到初始位移。循环内部不插入别的指令。FIFO 转置的 packed Macro 仍经原有的有界前端。
 
-NVX1 可按镜像复用除起拍外全部字段一致的 24 字配置。模板调用可对相同配置的等间隔起拍作循环编码，每次调用都保持原有 resident 命令边界。物理存储按实际写入的模板、调用和镜像头计费。模板调用和原生 SXM 循环都要求配套解码器。
+NVX3 本地流可按镜像复用除起拍外全部字段一致的 12 字配置。模板调用可对相同配置的等间隔起拍作循环编码，每次调用都保持原有 resident 命令边界。物理存储按实际写入的模板、调用和镜像头计费。模板调用和原生 SXM 循环都要求配套解码器。
 
 实现、计时和回归数据见 [LPU32 指令压缩](../../docs/lpu32_icu_compression.zh-CN.md)。
 

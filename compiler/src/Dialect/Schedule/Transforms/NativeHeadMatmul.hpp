@@ -1,5 +1,5 @@
 // Native WS head contraction. A complete K reduction stays on NMX2.
-// Vector epilogues are separate NVX1 regions after the FP32 drain.
+// Vector epilogues are separate NVX3 regions after the FP32 drain.
 mlir::LogicalResult emitNativeHeadMatmul(mlir::IRRewriter& r, stream::VxmOp op,
                                         const target::LPUTargetModel& target) {
     r.setInsertionPoint(op);

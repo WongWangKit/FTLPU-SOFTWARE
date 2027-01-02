@@ -587,7 +587,7 @@ def measured_run(folder, ident, metadata):
     proof.require(str(metadata.get("source","")).strip(), "请提供边界与算量依据")
     side, vxm = metadata["mxm_per_side"],metadata["vxm_slots"]
     measured = measure_trace(directory,metadata["ready_exclusive"],mxms_per_hemisphere=side,
-                             vxm_slots=vxm, trace_name=trace.name)
+                             vxm_slots=vxm, sfu_slots=metadata.get("sfu_slots",0), trace_name=trace.name)
     wall,net = measured["input_to_output_ready"],measured["compute_window"]
     proof.require(0 < net["cycles"] <= wall["cycles"], "无有效设备调用或窗口无效")
     for w in (wall,net):
@@ -618,7 +618,9 @@ def score_performance(folder, row):
                   all(int(r["inner_count"])==int(r["outer_count"])==1 for r in (call, readback)),
                   "点积测试要求单次设备调用并单列诊断回读")
     sha = hashlib.sha256((out/"x.bin").read_bytes()+(out/"w.bin").read_bytes()).hexdigest()
-    meta = dict(mxm_per_side=config["throughput"]["mxms_per_hemisphere"],vxm_slots=config["vxm"]["alus"],
+    meta = dict(mxm_per_side=config["throughput"]["mxms_per_hemisphere"],
+                vxm_slots=config["vxm"]["alus"] + config["vxm"].get("sfus",0),
+                sfu_slots=config["vxm"].get("sfus",0),
                 mac_per_mxm_cycle=(t["tiles_per_slice"]*t["lanes_per_tile"])**2,
                 logical_macs=m*k*n, ready_exclusive=int(call["end"]),
                 readback_cycles=int(readback["end"])-int(readback["start"]), inputs_sha256=sha,

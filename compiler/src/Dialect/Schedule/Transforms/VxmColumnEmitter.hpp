@@ -57,7 +57,7 @@ struct ColumnChain {
         cmd.resident.count=count;
         cmd.resident.interval=spacing;
         cmd.columns=plan;
-        validate_vxm_command(cmd);
+        validate_vxm_candidate(cmd);
         return cmd;
     }
 };
@@ -155,7 +155,7 @@ mlir::LogicalResult emitSingleHopGateProduct(mlir::IRRewriter &r,stream::VxmOp o
         auto mag=first.step(2,O::Max,neg,x);
         auto arg=first.step(3,O::Multiply,mag,first.constant(-0.5f));
 #ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
-        // No fixed EXP / reciprocal slots on this NVX2 profile. The
+        // No fixed EXP / reciprocal slots on this NVX3 profile. The
         // consumer offsets below are derived from actual retirements.
         constexpr unsigned expCol=4, reciprocalCol=7;
 #else
@@ -357,7 +357,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
        count>kVxmResidentMaxCount || z.getDimSize(0)!=(reduce?1:count) ||
        z.getDimSize(1)!=word || !(z.getElementType().isF32() || z.getElementType().isBF16()) ||
        sl!=hw::kTileRows || target.streams().streams_per_direction!=32)
-        return first.emitError("invalid NVX2 planar row geometry ") << x << " " << y << " " << z
+        return first.emitError("invalid NVX3 planar row geometry ") << x << " " << y << " " << z
            << " lhs " << lhs.both << "/" << lhs.west << " rhs " << rhs.both << "/" << rhs.west << " dst " << out.both << "/" << out.west << " access " << bool(out.access);
     const bool products=first->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_products");
     const bool pair=products && ops.size()==3;
@@ -418,7 +418,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             for(int i=0;i<planes;++i) {
                 auto hop=target.transport_latency(target::StreamEndpoint::Mem,
                     target::StreamEndpoint::VxmInput,target::StreamDirection::West,ports[port].slice+i);
-                if(!hop) return first.emitError("missing NVX2 row input route");
+                if(!hop) return first.emitError("missing NVX3 row input route");
                 arrival=std::max<int64_t>(arrival,refill+*hop);
             }
         }
@@ -450,7 +450,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         if(step.getLhs()!=prior || (step!=last && (step.getReduce() ||
                 !step.getResult().getType().getElementType().isF32())) ||
            (step.getReduce() && !reduce))
-            return step.emitError("invalid NVX2 row chain");
+            return step.emitError("invalid NVX3 row chain");
         auto kind=step.getKind();
         Op op;
         unsigned function=4;
@@ -462,11 +462,11 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
 #ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
             op=Op::Special0;
 #else
-            if(kind=="log")return step.emitError("unsupported NVX2 row operation");
+            if(kind=="log")return step.emitError("unsupported NVX3 row operation");
             while(col%4!=(function==0?1u:3u)) ++col;
             op=function==2?Op::Special1:Op::Special0;
 #endif
-        } else return step.emitError("unsupported NVX2 row operation");
+        } else return step.emitError("unsupported NVX3 row operation");
         Input other{};
         if(ftlpu::vxm_column_binary(op)) {
             if(step.getUseImmediate()) other=chain.constant(step.getImmediate().convertToFloat());
@@ -474,13 +474,13 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
             else if(step.getRhs()==first.getLhs()) other=a;
             else if(binary && step.getRhs()==first.getRhs()) other=b;
             else if(auto it=available.find(step.getRhs());it!=available.end())other=it->second;
-            else return step.emitError("unbound NVX2 operand");
+            else return step.emitError("unbound NVX3 operand");
         }
 #ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
         // One mirrored output, or two reduction columns, still need space.
-        if(col >= (reduce ? 14u : 15u)) return step.emitError("NVX2 row column capacity");
+        if(col >= (reduce ? 14u : 15u)) return step.emitError("NVX3 row column capacity");
 #else
-        if(col>=14) return step.emitError("NVX2 row column capacity");
+        if(col>=14) return step.emitError("NVX3 row column capacity");
 #endif
         value=chain.step(col++,op,value,other,
             step.getResult().getType().getElementType().isBF16()?F::Bf16:F::Fp32,function);
@@ -491,7 +491,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
     if(reduce) {
         auto kind=last->getAttrOfType<mlir::StringAttr>("reduction_kind");
         if(!kind || (kind.getValue()!="max" && kind.getValue()!="add") || value.format!=F::Fp32)
-            return last.emitError("unsupported NVX2 time reduction");
+            return last.emitError("unsupported NVX3 time reduction");
         auto result=chain.step(col,kind.getValue()=="max"?Op::Max:Op::Add,value);
         chain.plan.columns[col].rhs=result;
         value=result;
@@ -530,7 +530,7 @@ mlir::LogicalResult emitColumnRows(mlir::IRRewriter &r,
         const int64_t rows=types[port].getDimSize(0);
         auto view=in.access.value_or(analysis::PlanarReadPlan{rows,1,0,rows,1,0,rows});
         if(in.broadcastRowRepeat || view.rowChunk<=0 || rows%view.rowChunk || (rows>1 && view.rowStride!=1))
-            return first.emitError("NVX2 rows require contiguous groups or a broadcast row");
+            return first.emitError("NVX3 rows require contiguous groups or a broadcast row");
         for(int plane=0;plane<(types[port].getElementType().isF32()?4:2);++plane) {
             auto slice=in.slice+plane;
             auto hop=target.transport_latency(E::Mem,E::VxmInput,D::West,slice).value();

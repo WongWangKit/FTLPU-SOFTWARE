@@ -126,7 +126,7 @@ def experiment(opts):
             replay = folder / "replay.ftlpu"
             run([*cmd, "--input-plan", plan, "--output", replay], folder / "replay.log")
             image = binary.read_bytes()
-            assert replay.read_bytes() == image and b"NVX1" in image
+            assert replay.read_bytes() == image and b"NVX3" in image
             if width == 4:
                 assert "NMX2 task_rows=4 reuse_gate_weight=1" in (folder / "compile.log").read_text()
             operands = data / "operands.bf16"

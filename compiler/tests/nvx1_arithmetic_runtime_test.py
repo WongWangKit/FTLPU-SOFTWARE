@@ -1,4 +1,4 @@
-"""Exact small-integer/dyadic probes of grouped NVX1 operations on LPU32."""
+"""Exact small-integer/dyadic probes of grouped NVX3 operations on LPU32."""
 from nvx1_operator_coverage_test import cases, source
 from nvx1_model_regression_test import bf16_bits, execute_resident_kernel, check_native_exports
 import argparse
@@ -78,7 +78,7 @@ def run(opts):
         row = dict(operation=name, elements=expected.size, status='failed')
         try:
             execute_resident_kernel(opts, out, row)
-            assert check_native_exports(out/'actual.runtime.ftlpu', out/'runtime_icu_programs', {'NVX1'})
+            assert check_native_exports(out/'actual.runtime.ftlpu', out/'runtime_icu_programs', {'NVX3'})
             got = np.fromfile(out/'actual.0.bin', expected.dtype).reshape(ref.shape)
             row['changed'] = int(np.count_nonzero(got != expected))
             expected.tofile(out/'expected.bin')

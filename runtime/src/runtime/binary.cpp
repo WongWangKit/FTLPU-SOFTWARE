@@ -1995,11 +1995,7 @@ void validate_native_compute_images(const BinaryProgram& program)
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
             const auto [vxm, rows] = decode_vxm_program_image(image.words);
             for (const auto& run : vxm.runs) {
-                if (!run.command.columns
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
-                    && !run.command.groups
-#endif
-                ) continue;
+                if (!run.command.groups) continue;
                 const auto& h = program.hardware;
                 if (h.vxm_alus != 16 || h.streams_per_direction != 32 ||
                     h.tile_rows != hw::kTileRows || h.lanes_per_tile != hw::kLanesPerTile)
@@ -2007,14 +2003,7 @@ void validate_native_compute_images(const BinaryProgram& program)
                 const auto& cmd = run.command.resident;
                 const auto count = cmd.count * (run.per_token ? rows : 1u);
                 const auto last = std::uint64_t(run.start) +
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
-                    (run.command.groups ? VxmGroupTiming::last(*run.command.groups,count,cmd.interval) :
-#endif
-                    vxm_column_last_result(*run.command.columns, count, cmd.interval)
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
-                    )
-#endif
-                    ;
+                    VxmGroupTiming::last(*run.command.groups,count,cmd.interval);
                 // The binary horizon is the final SL0 issue/result cycle.
                 // Barrier admission also accounts for all remaining lanes.
                 if (last > program.max_cycle)

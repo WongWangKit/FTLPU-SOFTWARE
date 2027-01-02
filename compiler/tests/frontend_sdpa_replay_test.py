@@ -94,7 +94,7 @@ def run(build, target, folder, out, rows):
     timing = runtime_metrics(replay)
     if timing["host_operations"] or "sxm_architecture=fifo" not in (replay / (runner.stem + ".log")).read_text().split():
         raise ValueError("expected FIFO ModelSession with zero host operations")
-    check_native_exports(replay / "actual.runtime.ftlpu", replay / "runtime_icu_programs", {"NMX2", "NVX1"})
+    check_native_exports(replay / "actual.runtime.ftlpu", replay / "runtime_icu_programs", {"NMX2", "NVX3"})
     config = json.loads(target.read_text(encoding="utf-8-sig"))
     topo, rate = config["topology"], config["throughput"]
     lanes = topo["lanes_per_tile"]

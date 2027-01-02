@@ -62,6 +62,8 @@ def main():
     p.add_argument('--rotary-offset',type=int,default=448)
     p.add_argument('--theta',type=float,default=10000.0)
     p.add_argument('--rope-tile-overlap',action='store_true')
+    p.add_argument('--expect-vector',action='store_true',
+                   help='Check interleaved RoPE expanded to planar FIFO and ordinary native vector arithmetic')
     p.add_argument('--half-split',action='store_true',help='Exercise ordinary half-split RoPE through the shared compiler lowering')
     a=p.parse_args();out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=True)
     x=(np.random.default_rng(1907).normal(size=(a.sequence,a.heads,a.head_dim)).astype('f4') if a.synthetic
@@ -96,7 +98,19 @@ def main():
         run([exe('compiler','ftlpu-compile'),'--input',out/'kernel.mlir','--input-stage','kernel','--target-config',a.target_config.resolve(),
              '--icu-compression','raw-macro','--output',out/'program.ftlpu'],out/'compile.log',env)
         plan=json.loads((out/'graph_plan.json').read_text())
-        if a.half_split:
+        if a.expect_vector:
+            if a.half_split or a.rope_tile_overlap:
+                raise ValueError("vector evidence requires ordinary interleaved RoPE without tile overlap")
+            nodes={n["name"]:n for n in plan["nodes"]}
+            assert not any(n.get("native_planar_rotary") for n in nodes.values())
+            for root in ("rope", "inverse"):
+                prefixes=[name[:-4] for name in nodes if name.startswith(root+".") and name.endswith(".rne")]
+                assert prefixes
+                for prefix in prefixes:
+                    assert all(prefix+"."+op in nodes for op in ("cos","sin","add","rne"))
+                    assert nodes[prefix+".x0"]["direct_fifo_capture"]
+            record["pipeline_structure"]=dict(status="passed",lowering="interleaved planar FIFO vector")
+        elif a.half_split:
             assert not any(n.get('native_planar_rotary') for n in plan['nodes'])
             record['pipeline_structure']=dict(status='passed',lowering='ordinary planar vector arithmetic')
         else:

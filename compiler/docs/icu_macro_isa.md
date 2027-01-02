@@ -9,7 +9,7 @@ for five MXM streams with 40 contexts per stream. One-dimensional runs take
 2–5 words. Two-dimensional runs take 4–8 words and can reset or advance
 the accumulator base or alternate the Load and Compute buffers across tiles.
 MEM uses packed Macro streams. The SXM transpose path depends on the target.
-Baseline VXM uses NVX1. Synchronization and C2C transport controls retain their semantics.
+All VXM images use NVX3. Recompile NVX1 and NVX2 packages. Synchronization and C2C transport controls retain their semantics.
 
 Repeat2D, FU-specific 2-D/3-D packets (including short forms), WRITE_READ_2D,
 STREAM_ND, MEM slice programs, SXM tile programs and SXM/VXM RUN_2D/RUN_3D are
@@ -42,7 +42,7 @@ timed loop over LocalTranspose or VectorRotate. A rotation can advance by
 a constant step modulo the encoded width and resets on each outer iteration.
 The FIFO transpose Macro path retains its bounded decoder.
 
-NVX1 can store repeated 24-word configurations once per image. A call
+NVX3 local streams can store repeated 12-word configurations once per image. A call
 specifies its start, template index and repetition count, plus a period
 for repeated acceptances. Each acceptance keeps the original resident
 boundaries. These formats require the matching CModel decoder.

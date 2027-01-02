@@ -1,4 +1,4 @@
-"""Exercise the NVX1 image budget at Schedule -> device-task serialization."""
+"""Exercise the NVX3 image budget at Schedule -> device-task serialization."""
 import argparse
 import json
 from pathlib import Path

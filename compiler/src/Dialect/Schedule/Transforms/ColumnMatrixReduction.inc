@@ -31,7 +31,7 @@ void foldColumnReductions() {
     if(!a || integer(op,"frames")!=1 || integer(op,"resident_count")!=word ||
        integer(op,"resident_interval")!=1)return ftlpu::VxmProgram{};
     auto data=a.asArrayRef();
-    return ftlpu::decode_vxm_program_image(std::vector<uint32_t>(data.begin(),data.end())).first;
+    return ftlpu::decode_vxm_candidate(std::vector<uint32_t>(data.begin(),data.end())).first;
   };
   std::map<I,I> stage;
   for(auto &r:nodeRanges)if(auto rec=r.getAsObject())
@@ -116,7 +116,7 @@ void foldColumnReductions() {
       if(m.getSlice()!=w.getSlice() || m.getBank()!=w.getBank() ||
          integer(m,"address")!=integer(w,"address"))return;
     }
-    // NVX2 already rounds a multiply to FP32 and canonicalizes NaNs.
+    // NVX3 already rounds a multiply to FP32 and canonicalizes NaNs.
     // In this case multiplying the stored value by positive one again
     // cannot change even subnormals or the sign of zero. Feed both
     // feedback columns directly; do not apply this to arbitrary inputs.
@@ -166,7 +166,7 @@ void foldColumnReductions() {
     }
     }
     try {
-      auto image=ftlpu::encode_vxm_program_image(p);
+      auto image=ftlpu::encode_vxm_candidate(p);
       one->setAttr("ftlpu.column_program",s.b.getDenseI32ArrayAttr(
           llvm::ArrayRef<int32_t>(reinterpret_cast<const int32_t*>(image.data()),image.size())));
     } catch(const std::invalid_argument &) {return;}

@@ -1,5 +1,5 @@
 // Graph-level decompositions. These are planner operations: every arithmetic
-// step becomes a physical NVX1 region, including feedback and BF16 conversion.
+// step becomes a physical NVX3 region, including feedback and BF16 conversion.
 Tensor nativeNormRows(const std::string &name,const Tensor &x,const Tensor *gain,
                       float epsilon,float scale) {
   const I word=target.memory().bytes_per_word;
@@ -110,7 +110,7 @@ std::vector<Tensor> nativeDeltaScan(const std::string &name,const std::vector<Te
                                     I heads,I k,I v) {
   const I tokens=x[0].shape[0],word=target.memory().bytes_per_word;
   if(x[5].dtype!="f32" || x[0].dtype!="bf16" || k>fc::native::maxResidentRows)
-    throw std::runtime_error("NVX1 delta scan requires BF16 QKV, FP32 State and a resident key axis");
+    throw std::runtime_error("NVX3 delta scan requires BF16 QKV, FP32 State and a resident key axis");
   std::vector<Tensor> states,headOutput;
   for(I h=0;h<heads;++h) {
     auto state=sliceRows(x[5],h*k,k);
@@ -328,7 +328,7 @@ std::vector<Tensor> nativeVectorRegion(const std::string &name,mlir::func::FuncO
         b=view(b,order,b.shape);
       }
       result=planarBinaryResult(label,a,b,kind.str(),op.getResult().getType().getElementType().isBF16()?"bf16":"f32");
-    } else throw std::runtime_error("unsupported mixed NVX1 reduction region at "+name);
+    } else throw std::runtime_error("unsupported mixed NVX3 reduction region at "+name);
   }
   std::vector<Tensor> outputs;
   for(auto value:fn.front().getTerminator()->getOperands())outputs.push_back(values.lookup(value));

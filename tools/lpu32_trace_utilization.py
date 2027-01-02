@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 
 # Runtime VXM.C<n> events report SL0 arithmetic stages, one per physical ALU.
-# The eight control queues each serve a pair of columns.
-LPU32_VXM_SLOTS = 16
+# NVX3 also reports eight independently issued VXM.SFU<n> resources.
+LPU32_VXM_SLOTS = 24
 
 
 def vxm_bypass(detail):
@@ -60,7 +60,7 @@ def measure(folder):
             if count != stage["tokens"] * summary["hash_columns"]:
                 raise ValueError("Ingress trace did not cover every lookup")
         cycles=sum(s["cycles"] for s in stages)
-        active=dict.fromkeys(["MXM.E0.Compute", "MXM.W0.Compute", *(f"VXM.C{i}" for i in range(LPU32_VXM_SLOTS))], 0)
+        active=dict.fromkeys(["MXM.E0.Compute", "MXM.W0.Compute", *(f"VXM.C{i}" for i in range(16)), *(f"VXM.SFU{i}" for i in range(8))], 0)
         return dict(period_cycles=cycles, mxm=0., vxm=0., active=active,
                     input_to_output_ready=occupancy_window(active,0,cycles),
                     compute_window=dict(cycles=0,mxm=None,vxm=None),
@@ -128,7 +128,9 @@ def aggregate(stages, trace_end, ready_interval=None):
 
 
 def measure_trace(folder,limit,*,mxms_per_hemisphere=1,vxm_slots=LPU32_VXM_SLOTS,cold_duration=False,
-                  trace_name="runtime.pipeline.csv", sfu_slots=0):
+                  trace_name="runtime.pipeline.csv", sfu_slots=None):
+    if sfu_slots is None:
+        sfu_slots = 8 if vxm_slots == 24 else 0
     input_markers = {"C2C.HostInput", "C2C.TableLookup", "C2C.StatePageIn"}
     if limit is None:
         # Multi-invocation traces can include an intermediate index store.
@@ -293,8 +295,10 @@ def net_mxm_budget(usage, minimum_percent):
 
 
 def measure_model_compute(folder, output_ready_cycle, mxms_per_hemisphere, macs_per_mxm_cycle,
-                          logical_macs_by_op, *, vxm_slots=LPU32_VXM_SLOTS, sfu_slots=0):
+                          logical_macs_by_op, *, vxm_slots=LPU32_VXM_SLOTS, sfu_slots=None):
     """Record runtime slot occupancy and logical model MACs per available peak MAC."""
+    if sfu_slots is None:
+        sfu_slots = 8 if vxm_slots == 24 else 0
     if macs_per_mxm_cycle < 1 or mxms_per_hemisphere < 1 or any(v < 0 for v in logical_macs_by_op.values()):
         raise ValueError("invalid MXM capacity or logical MAC count")
     usage = measure_trace(folder, output_ready_cycle, mxms_per_hemisphere=mxms_per_hemisphere,

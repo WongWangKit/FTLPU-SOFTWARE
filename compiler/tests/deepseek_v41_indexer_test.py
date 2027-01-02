@@ -181,7 +181,7 @@ def execute(a,model,outputs,gold,dtypes,scope,extra=None,export_columns=True,col
                 if expected=='wide':
                     expected='fifo'
                 assert 'sxm_architecture='+expected in execution.split(), 'SXM build and requested hardware differ'
-                assert b'NVX1' in program.read_bytes(), 'missing native VXM image'
+                assert b'NVX3' in program.read_bytes(), 'missing native VXM image'
                 record['sxm_architecture']=expected
             record.update(runtime=stats,timing=trace_times(out/'runtime.pipeline.csv'))
         if 'weight_page_runtime_wait_cycles' in record['runtime']:

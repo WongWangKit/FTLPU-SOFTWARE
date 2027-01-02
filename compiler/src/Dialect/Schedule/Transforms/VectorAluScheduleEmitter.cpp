@@ -295,7 +295,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
 {
     if(op.getKind()=="head_matmul") {
         if(chain.size()!=1)
-            return op.emitError("head_matmul epilogue requires a separate NVX1 region");
+            return op.emitError("head_matmul epilogue requires a separate NVX3 region");
         return emitNativeHeadMatmul(r,op,target);
     }
     const bool squareSum=chain.size()==2 && matchSquareSum(op,chain[1]);
@@ -361,7 +361,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
         op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.resident_narrow_product");
 #ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
     if (op->getParentOfType<mlir::func::FuncOp>()->hasAttrOfType<mlir::UnitAttr>("ftlpu.column_rows")) {
-        if(!packed || packedColumns!=1) return op.emitError("NVX2 row geometry");
+        if(!packed || packedColumns!=1) return op.emitError("NVX3 row geometry");
         bool products=op->getParentOfType<mlir::func::FuncOp>()->hasAttr("ftlpu.column_products");
         if(products) {
             for(auto stage:chain.drop_front()) {
@@ -456,7 +456,7 @@ mlir::LogicalResult lowerOne(mlir::IRRewriter& r, stream::VxmOp op,
         if (narrowProduct) r.eraseOp(op);
         return mlir::success();
     }
-    return op.emitOpError("no NVX1 frame for this operand layout; replan using mirrored planar words");
+    return op.emitOpError("no NVX3 frame for this operand layout; replan using mirrored planar words");
 }
 } // namespace
 
@@ -870,7 +870,7 @@ mlir::LogicalResult lowerVectorAluSchedules(mlir::IRRewriter& r,
     function.walk([&](stream::VxmOp op) { placed.push_back(op); });
     if (mlir::failed(verifyVectorPorts(placed,target))) return mlir::failure();
     for (auto op : function.getOps<kernel::ScaledMatvecOp>())
-        return op.emitOpError("scaled contraction requires a native NMX2/NVX1 plan");
+        return op.emitOpError("scaled contraction requires a native NMX2/NVX3 plan");
     if(function->hasAttr("native_packed_update_lhs"))
         return emitNativePackedUpdate(r,function,target);
     llvm::SmallVector<stream::VxmOp> ops;

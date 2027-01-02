@@ -143,7 +143,7 @@ void pipelineLoadedPanels() {
     // independent work. Its consumers and return buses are checked below.
     // A pure FP32 output stripe can retire on its original return
     // ports while the next independent Store fills the other buffer.
-    // Unlike a BF16 handoff to NVX2, there are no vector readers or
+    // Unlike a BF16 handoff to NVX3, there are no vector readers or
     // passive routes in this pair of epochs.
     const bool splitDrain=rotary && output && !terminalReturn;
     // A full attention invocation also uses these physical result
@@ -189,7 +189,7 @@ void pipelineLoadedPanels() {
     // mirrors. Carry that closed suffix intact into a read-only epoch.
     Op column=nullptr;
     for(auto op:p.vectors)if(at(op)>=tail) {
-      // Independent NVX2 work may finish after the final activation.
+      // Independent NVX3 work may finish after the final activation.
       // Leave it before the cut and charge the full frame to drained.
       if(rotary && (!output || retainRoutes))continue;
       if(splitDrain || !output || column || !op->hasAttr("ftlpu.column_program") ||

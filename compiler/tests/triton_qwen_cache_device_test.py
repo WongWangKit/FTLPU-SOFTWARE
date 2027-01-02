@@ -133,7 +133,7 @@ def compile_step(args, folder, bn, past):
     assert ("rope_head_group =" in ir) == bool(bn and not decode)
     run(folder, "compile", [*cmd, "--verify-icu-issues", "--output", image], "verified ICU")
     binary = image.read_bytes()
-    assert b"NMX2" in binary and b"NVX1" in binary
+    assert b"NMX2" in binary and b"NVX3" in binary
     replay = folder / "replay.ftlpu"
     run(folder, "replay", [*cmd, "--input-plan", plan, "--output", replay])
     assert binary == replay.read_bytes()

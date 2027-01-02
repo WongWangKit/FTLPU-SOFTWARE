@@ -246,7 +246,7 @@ bool pairPageIngress(bool prefix,bool packed=false) {
       }
       auto m=llvm::cast<Mem>(op);
       const I sr=m.getPackedStream();
-      // NVX2 inputs travel in the opposite direction. Its outputs
+      // NVX3 inputs travel in the opposite direction. Its outputs
       // use only the low half of the outward SRs. An SXM or a
       // parameter may also use a high lane.
       for(Op sx:q.fifos)if(at(sx)<drain+advance) {

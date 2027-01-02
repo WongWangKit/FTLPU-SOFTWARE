@@ -773,18 +773,18 @@ void OnlinePerformance::add_launch(std::uint64_t begin, std::uint64_t cycles,
                                    const ExecutableHardwareConfig& hardware) {
   const auto units = hardware.hemispheres * hardware.mxms_per_hemisphere;
   if (!units || !hardware.vxm_alus ||
-      (launches && (units != mxm_units || hardware.vxm_alus != vxm_units)))
+      (launches && (units != mxm_units || hardware.vxm_alus + 8 != vxm_units)))
     throw std::logic_error("online statistics require a consistent compute topology");
   // ModelSession launches are serialized, although the transfers they
   // initiate may overlap. Do not sum intersecting invocation intervals.
   if (begin < end || counts.idle_page_wait > counts.page_wait ||
       counts.page_wait > cycles || counts.mxm_slots > units * cycles ||
-      counts.vxm_slots > hardware.vxm_alus * cycles)
+      counts.vxm_slots > (hardware.vxm_alus + 8) * cycles)
     throw std::logic_error("inconsistent online launch interval or slot counts");
   mark_input(begin);
   ++launches;
   mxm_units = units;
-  vxm_units = hardware.vxm_alus;
+  vxm_units = hardware.vxm_alus + 8;
   invocation_cycles += cycles;
   compute.mxm_slots += counts.mxm_slots;
   compute.vxm_slots += counts.vxm_slots;

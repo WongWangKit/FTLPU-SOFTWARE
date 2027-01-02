@@ -10,7 +10,7 @@ struct VectorPort {
     explicit operator bool() const { return bool(home); }
     int64_t field(llvm::StringRef name) const {
         auto a=home.getAs<mlir::IntegerAttr>(name);
-        if(!a) throw std::runtime_error("incomplete NVX1 placement: "+name.str());
+        if(!a) throw std::runtime_error("incomplete NVX3 placement: "+name.str());
         return a.getInt();
     }
     auto slices() const {return home.getAs<mlir::ArrayAttr>("slices");}

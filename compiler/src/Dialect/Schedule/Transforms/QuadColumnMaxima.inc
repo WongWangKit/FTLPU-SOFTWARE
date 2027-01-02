@@ -159,7 +159,7 @@ auto mergeHeadMaxima=[&]() {
       image.runs.front().command.columns=program[j];
       try {
         ftlpu::validate_vxm_columns(program[j],word,1);
-        auto code=ftlpu::encode_vxm_program_image(image);
+        auto code=ftlpu::encode_vxm_candidate(image);
         raw[j]=s.b.getDenseI32ArrayAttr(llvm::ArrayRef<int32_t>(
              reinterpret_cast<const int32_t*>(code.data()),code.size()));
       } catch(const std::invalid_argument &){return false;}

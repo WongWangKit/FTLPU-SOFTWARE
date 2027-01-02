@@ -57,9 +57,13 @@ inline void write_activity(std::ostream& out, const ftlpu::UnitActivity& a,
         unit("DMA" + suffix, a.dma[side]);
     }
     unit("VXM", a.vxm);
-    for (std::size_t i = 0; i < p.vxm_units; ++i) {
+    for (std::size_t i = 0; i < a.arithmetic.size(); ++i) {
         unit("VXM.C" + std::to_string(i), a.arithmetic.at(i));
         vxm += a.arithmetic[i].cycles;
+    }
+    for (std::size_t i = 0; i < a.sfu.size(); ++i) {
+        unit("VXM.SFU" + std::to_string(i), a.sfu[i]);
+        vxm += a.sfu[i].cycles;
     }
     if (mxm != p.compute.mxm_slots || vxm != p.compute.vxm_slots)
         throw std::logic_error("unit interval union differs from runtime slot counts");

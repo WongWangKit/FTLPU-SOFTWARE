@@ -290,8 +290,6 @@ struct RuntimeExecutionTrace::InstructionDetails {
         constexpr const char* src[] = {"Stream","Immediate","Feedback","Previous",
                                        "Original","Auxiliary","Accumulator"};
         std::ostringstream out;
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
         if (c.groups) {
             auto count=r.count*(run->per_token?vxm_rows:1);
             out << "params=template isa=NVX3 compute=FP32 repeat=" << count
@@ -299,31 +297,7 @@ struct RuntimeExecutionTrace::InstructionDetails {
                 << VxmGroupTiming::last(*c.groups,count,r.interval);
             return out.str();
         }
-#endif
-        if (c.columns) {
-            const auto& p2 = *c.columns;
-            const auto count = r.count * (run->per_token ? (t ? t->task.valid_rows : vxm_rows) : 1);
-            out << "params=template run=" << (run - p->runs.begin())
-                << " isa=NVX2 first_column=" << p2.first_column << " compute=FP32 repeat="
-                << count << " interval=" << r.interval << " last_result_offset="
-                << vxm_column_last_result(p2, count, r.interval);
-            for (unsigned i = 0; i < p2.columns.size(); ++i) {
-                const auto& col = p2.columns[i];
-                if (!col.active) continue;
-                const char* name = ops[unsigned(col.op)];
-#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
-                constexpr const char* special[] = {"Exp","Reciprocal","Rsqrt","Log"};
-                if (col.special_function != VxmColumn::implicit_function)
-                    name = special[col.special_function];
-#endif
-                out << " column" << i << '=' << name << ',' << col.issue
-                    << ',' << vxm_column_result(col) << ',' << fmt[unsigned(col.output)];
-                if (col.emit) out << " emit_pair" << i << '=' << col.output_pair;
-            }
-            return out.str();
-        }
-#endif
-        out << "params=template run=" << (run - p->runs.begin())
+        out << "params=template isa=NVX3 mode=local run=" << (run - p->runs.begin())
             << " global_word=" << g.encode() << " chain=" << (2u << g.chain)
             << " compute=" << fmt[unsigned(g.compute)] << " lhs=" << fmt[unsigned(g.lhs)]
             << " rhs=" << fmt[unsigned(g.rhs)] << " accumulate=" << r.accumulate
@@ -586,14 +560,8 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     } else if (capture) {
         unsigned busy = 0, waiting = 0, consumed = 0, results = 0;
         for (std::size_t t = 0; t < VxmSlice::kTileCount; ++t) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
             const auto& out = vxm.tile_output(t);
             busy += !vxm.tile_idle(t);
-#else
-            const auto& tile = vxm.native_tile(t);
-            const auto& out = tile.output();
-            busy += !tile.idle();
-#endif
 #ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
             if (vxm.grouped()) {
                 consumed += bool(vxm.group_inputs(t,Hemisphere::East) | vxm.group_inputs(t,Hemisphere::West));
@@ -629,22 +597,20 @@ void RuntimeExecutionTrace::sample_native(TspSliceSystem& system, std::int64_t c
     if (start != std::string_view::npos) {
         const auto edge = log.substr(start, log.find('\n', start) - start);
         const bool groups = log.find("NVX3 cycle=")!=std::string_view::npos;
-        const bool columns = edge.find(" columns=1") != std::string_view::npos;
         if (edge.find("load=1") != std::string_view::npos) {
             if (groups)
                 record_interval(cycle,cycle+1,"VXM.Command","NVX3_COMMAND stage=accept evidence=observed",
                                 1,true,details_ ? details_->vector_command(system) : std::string{});
             else if (cycle > 0)
                 record_interval(cycle - 1, cycle, "VXM.Command",
-                    columns ? "NVX2_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one"
-                            : "NVX1_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one", 1, true,
+                    "NVX3_LOCAL_COMMAND stage=accept evidence=derived rule=sl0_load_minus_one", 1, true,
                     details_ ? details_->vector_command(system) : std::string{});
-            emit("VXM.Configure", "configure", groups ? "NVX3_CONFIGURE" : columns ? "NVX2_CONFIGURE" : "NVX1_CONFIGURE", "evidence=observed sl=0");
+            emit("VXM.Configure", "configure", "NVX3_CONFIGURE", "evidence=observed sl=0");
         }
         if (edge.find("execute=1") != std::string_view::npos)
-            emit("VXM.Execute", "execute", groups ? "NVX3_EXECUTE" : columns ? "NVX2_EXECUTE" : "NVX1_EXECUTE", "evidence=observed sl=0");
+            emit("VXM.Execute", "execute", "NVX3_EXECUTE", "evidence=observed sl=0");
         if (edge.find("done=1") != std::string_view::npos)
-            emit("VXM.Done", "done", groups ? "NVX3_DONE" : columns ? "NVX2_DONE" : "NVX1_DONE", "evidence=observed sl=0");
+            emit("VXM.Done", "done", "NVX3_DONE", "evidence=observed sl=0");
     }
     if (!log.empty()) vxm_log_.str({});
 }
@@ -692,7 +658,10 @@ void RuntimeExecutionTrace::count_edge(TspSliceSystem& system, bool enabled,
                 mxm += bool(system.mxm_unit(unit).core().output().compute.front());
             }
     }
-    counts.add_edge(mxm, std::popcount(arithmetic_mask(system)), waiting_for_page(system, enabled));
+    const auto special = native_vxm_ && !system.compute_frozen()
+        ? std::popcount(system.vxm_unit().sfu_stages(0)) : 0;
+    counts.add_edge(mxm, std::popcount(arithmetic_mask(system)) + special,
+                    waiting_for_page(system, enabled));
 }
 
 void RuntimeExecutionTrace::sample(TspSliceSystem& system,

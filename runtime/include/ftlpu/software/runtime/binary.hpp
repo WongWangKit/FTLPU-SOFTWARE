@@ -291,7 +291,7 @@ struct BinaryQueueLinkSource {
     std::vector<BinaryScaleRelocation> scale_relocations{};
 };
 
-// A complete physical NMX2 or NVX1 program. MEM and SXM use QueueProgram.
+// A complete physical NMX2 or NVX3 program. MEM and SXM use QueueProgram.
 struct NativeComputeImage {
     enum class Kind : std::uint32_t { Mxm = 1, Vxm = 2 };
     Kind kind;

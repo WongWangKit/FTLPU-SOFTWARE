@@ -280,7 +280,7 @@ struct Calendar {
       compute.push_back(b.getDictionaryAttr(
           {b.getNamedAttr(
                "engine",
-               b.getStringAttr(image.kind == rt::NativeComputeImage::Kind::Mxm ? "NMX2" : "NVX1")),
+               b.getStringAttr(image.kind == rt::NativeComputeImage::Kind::Mxm ? "NMX2" : "NVX3")),
            b.getNamedAttr("unit", b.getI64IntegerAttr(image.unit)),
            b.getNamedAttr("words", b.getI64IntegerAttr(image.words.size()))}));
     for (auto &t : p.timelines)

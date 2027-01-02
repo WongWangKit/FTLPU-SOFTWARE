@@ -391,7 +391,7 @@ std::vector<InstructionRow> decode_queue(const QueueProgram& queue)
                 + " west_input_groups=" + std::to_string(top.west_input_groups);
         } else if (queue.kind == QueueKind::Vxm
                    && opcode == ftlpu::isa::IcuCommandOpcode::Instruction) {
-            throw std::invalid_argument("expected an NVX1 program image");
+            throw std::invalid_argument("expected an NVX3 program image");
         }
         if (!row.details.empty()) row.details += ' ';
         row.details += "instruction_kind="
@@ -604,7 +604,6 @@ try {
     const auto vxmPath = outputDirectory / "vxm_program.csv";
     const auto columnsPath = outputDirectory / "vxm_columns.csv";
     const std::vector<std::uint32_t>* vxmWords = nullptr;
-    bool hasColumns = false;
     std::vector<ftlpu::MxmProgramImage> mxmImages;
     std::optional<std::pair<ftlpu::VxmProgram, std::uint32_t>> vxmImage;
     // Export the linked stores themselves alongside the decoded run tables.
@@ -616,7 +615,7 @@ try {
     for (const auto& native : program.native_compute_images) {
         const bool mxm = native.kind == ftlpu::software::runtime::NativeComputeImage::Kind::Mxm;
         const std::string format = mxm ? "NMX2" :
-            native.words.at(0)==0x3358564eu ? "NVX3" : "NVX1";
+            "NVX3";
         const auto file = format + "_" + std::to_string(native.unit) + ".bin";
         std::ofstream image(outputDirectory / file, std::ios::binary | std::ios::trunc);
         image.exceptions(std::ios::badbit | std::ios::failbit);
@@ -642,29 +641,15 @@ try {
         const bool compact = ((*vxmWords)[2] & ftlpu::kVxmDictionary) != 0;
         if ((compact ? ftlpu::encode_vxm_program_image(resident, taskRows) : words) != *vxmWords)
             throw std::logic_error("native VXM image failed exact round trip");
-        constexpr std::size_t headerWords = 3, wordsPerRun = 25;
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-        hasColumns = words.front() == 0x3258564eu;
-        std::ofstream cols;
-        if (hasColumns) {
-            cols.exceptions(std::ios::badbit | std::ios::failbit);
-            cols.open(columnsPath, std::ios::trunc);
-            cols << "pc,word_offset,accept_cycle,first_column,column,operation,op_code,issue_offset,"
-                    "result_offset,latency,output_format,emit,output_pair,repeat,interval";
-            for (const auto side : {"lhs", "rhs"})
-                for (const auto name : {"source", "index", "format", "bits", "source_offset", "hops", "delay"})
-                    cols << ',' << side << '_' << name;
-            cols << '\n';
-        }
-#endif
+        constexpr std::size_t headerWords = 3, wordsPerRun = 1 + ftlpu::kLocalWords;
         std::ofstream csv(vxmPath, std::ios::trunc);
         csv.exceptions(std::ios::badbit | std::ios::failbit);
         csv << "pc,accept_cycle,per_token,global,active_mask,repeat,interval,flags,immediate_mask";
         for (unsigned q = 0; q < 8; ++q) csv << ",Q" << q;
         for (unsigned q = 0; q < 8; ++q) csv << ",immediate" << q;
         csv << ",phase,task_rows";
-        const bool grouped=words.front()==0x3358564eu;
-        if (hasColumns || grouped) csv << ",isa,word_offset,word_count";
+        const bool grouped=resident.runs.front().command.groups.has_value();
+        csv << ",isa,word_offset,word_count";
 #ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
         ftlpu::WaveTable templates;
         std::ofstream groups;
@@ -682,7 +667,6 @@ try {
         std::size_t offset = headerWords;
         for (std::size_t pc = 0; pc < resident.runs.size(); ++pc) {
             csv << pc;
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
             const auto& run = resident.runs[pc];
             const auto& cmd = run.command;
 #ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
@@ -721,84 +705,33 @@ try {
                 continue;
             }
 #endif
-            if (cmd.columns) {
-                const auto& p = *cmd.columns;
-                const auto size = ftlpu::vxm_column_record_words(p);
-                if (offset + size > words.size())
-                    throw std::logic_error("truncated NVX2 run");
-                csv << ',' << run.start << ',' << unsigned(run.per_token)
-                    << ",," << words[offset+5] << ',' << cmd.resident.count << ','
-                    << cmd.resident.interval << ",6";
-                // No legacy immediate mask, Q0..7, immediates or phase.
-                for (unsigned k = 0; k < 18; ++k) csv << ',';
-                csv << ',' << taskRows << ",NVX2," << offset << ',' << size << '\n';
-                using Source = ftlpu::VxmColumnSource;
-                using Op = ftlpu::rtl::VxmOperation;
-                constexpr const char* names[] = {"Bypass","Add","Subtract","Multiply","Negate",
-                                                 "Max","Special0","Rsqrt","Log"};
-                const auto format = [](ftlpu::rtl::Format f) {
-                    return f == ftlpu::rtl::Format::Bf16 ? "BF16" : "FP32";
-                };
-                std::size_t pos = offset + 6;
-                for (unsigned j = 0; j < p.columns.size(); ++j) {
-                    const auto& c = p.columns[j];
-                    if (!c.active) continue;
-                    const char* opname = c.op == Op::Special0
-                        ? (j % 4 == 1 ? "Exp" : "Reciprocal") : names[unsigned(c.op)];
-                    unsigned opcode = unsigned(c.op);
-#ifdef FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL
-                    constexpr const char* functions[] = {"Exp","Reciprocal","Rsqrt","Log"};
-                    opcode = ftlpu::vxm_column_opcode(c);
-                    if (c.special_function != ftlpu::VxmColumn::implicit_function)
-                        opname = functions[c.special_function];
-#endif
-                    cols << pc << ',' << pos << ',' << run.start << ',' << p.first_column
-                         << ',' << j << ',' << opname << ',' << opcode
-                         << ',' << c.issue << ',' << ftlpu::vxm_column_result(c)
-                         << ',' << ftlpu::rtl::vxm_operation_cycles(c.op) << ',' << format(c.output)
-                         << ',' << unsigned(c.emit) << ',' << c.output_pair << ','
-                         << cmd.resident.count * (run.per_token ? taskRows : 1u) << ',' << cmd.resident.interval;
-                    pos += 2;
-                    for (const auto* a : {&c.lhs, &c.rhs}) {
-                        constexpr const char* sources[] = {"None","Stream","Column","Immediate"};
-                        cols << ',' << sources[unsigned(a->source)] << ',' << a->index
-                             << ',' << format(a->format) << ',' << a->bits << ',';
-                        if (a->source == Source::Stream)
-                            cols << c.issue - 1 - a->delay << ",1," << a->delay;
-                        else if (a->source == Source::Column) {
-                            const auto ready = ftlpu::vxm_column_result(p.columns[a->index]);
-                            const auto hops = ftlpu::vxm_column_distance(a->index, j);
-                            cols << ready << ',' << hops << ',' << c.issue - ready - hops;
-                        } else {
-                            cols << ",0,0";
-                            if (a->source == Source::Immediate) ++pos;
-                        }
-                    }
-                    cols << '\n';
-                }
-                if (pos != offset + size) throw std::logic_error("NVX2 column offsets");
-                offset = pos;
-                continue;
-            }
-#endif
             if (offset + wordsPerRun > words.size())
-                throw std::logic_error("truncated NVX1 run");
-            for (std::size_t field = 0; field < wordsPerRun; ++field)
-                csv << ',' << words[offset + field];
-            csv << ',' << taskRows;
-            if (hasColumns) csv << ",NVX1," << offset << ',' << wordsPerRun;
+                throw std::logic_error("truncated NVX3 local run");
+            const auto &r = cmd.resident;
+            unsigned active = 0, immediates = 0;
+            for (unsigned q = 0; q < 8; ++q) {
+                active |= unsigned(r.config.active[q]) << q;
+                immediates |= unsigned(cmd.immediate[q].has_value()) << q;
+            }
+            const auto control = words[offset + 2];
+            csv << ',' << run.start << ',' << run.per_token << ',' << r.config.global.encode()
+                << ',' << active << ',' << r.count << ',' << r.interval << ','
+                << ((control >> 16) & 7) << ',' << immediates;
+            for (auto word : r.config.words) csv << ',' << unsigned(word);
+            for (auto value : cmd.immediate) csv << ',' << value.value_or(0);
+            csv << ',' << (control >> 19) << ',' << taskRows << ",NVX3,";
+            // Expanded PCs have no unique byte offset in a template image.
+            if (!compact) csv << offset << ',' << wordsPerRun;
+            else csv << ',';
             csv << '\n';
             offset += wordsPerRun;
         }
         if (offset != words.size()) throw std::logic_error("native VXM image length");
         csv.close();
-#ifdef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-        if (hasColumns) cols.close();
-#endif
     } else {
         std::filesystem::remove(vxmPath);
     }
-    if (!hasColumns) std::filesystem::remove(columnsPath);
+    std::filesystem::remove(columnsPath);
     const auto nativePath = outputDirectory / "native_mxm_runs.csv";
     if (mxmImages.empty()) {
         std::filesystem::remove(nativePath);
@@ -934,16 +867,6 @@ try {
         if (std::filesystem::remove(entry.path())) ++staleFilesRemoved;
     }
 
-    if (hasColumns) {
-        // Same little-endian words as prepare_program_images, including
-        // the image header, real immediates and any interleaved NVX1 runs.
-        std::ofstream raw(outputDirectory / "nvx2_0.imem.bin", std::ios::binary | std::ios::trunc);
-        raw.exceptions(std::ios::badbit | std::ios::failbit);
-        for (auto w : *vxmWords)
-            for (unsigned shift = 0; shift < 32; shift += 8)
-                raw.put(static_cast<char>((w >> shift) & 255));
-        raw.close();
-    }
     std::ofstream index(outputDirectory / "index.csv", std::ios::trunc);
     if (!index) throw std::runtime_error("cannot create ICU index.csv");
     index << "file,resource,queue_index,physical_location,active,"
@@ -1143,15 +1066,6 @@ try {
         << ",\n  \"native_image_words_32\": " << nativeWords
         << ",\n  \"weight_page_uses\": " << program.weight_page_uses.size() << "\n}\n";
     std::ofstream readme(outputDirectory / "README.txt", std::ios::trunc);
-    if (hasColumns)
-        readme << "nvx2_0.imem.bin holds " << vxmWords->size()
-               << " native 32-bit words including three header words. Native storage is "
-                  "separate from the macro ICU totals below. vxm_program.csv indexes runs. "
-                  "vxm_columns.csv gives one row per active physical column. Offsets other "
-                  "than word_offset are relative to command acceptance at SL0, iteration 0. "
-                  "Add superlane + iteration * interval for later edges. Stream and output "
-                  "pairs enumerate byte ports 2p and 2p+1. Column sources use physical IDs. "
-                  "Issue times are programmed values. See runtime.pipeline.csv for observations.\n\n";
     readme << "Source: " << input.string() << '\n'
            << "Target: " << program.target_name << '\n'
            << "Executable prefill horizon: 0.." << program.max_cycle << '\n'

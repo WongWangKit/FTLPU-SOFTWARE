@@ -339,7 +339,7 @@ try {
         [&]() { (void)rt::decode_mem_macro_imem(invalidPackedMem, queue.index); },
         "invalid MEM physical queue was decoded");
 
-    // NMX2 and NVX1 use native program storage. Only MEM and FIFO SXM
+    // NMX2 and NVX3 use native program storage. Only MEM and FIFO SXM
     // use this packed decoder (see sxm_macro_bitstream_test).
     for (auto kind : {rt::QueueKind::MxmLoad, rt::QueueKind::MxmCompute, rt::QueueKind::MxmDequant}) {
         expect_throw([&] { (void)rt::encode_sxm_macro_bitstream({kind, 0, {}}); },

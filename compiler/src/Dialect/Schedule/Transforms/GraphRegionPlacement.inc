@@ -853,7 +853,7 @@ bool finishGraphRegion() {
         auto data=op->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.column_program");
         if(!data)continue;
         auto words=data.asArrayRef();
-        auto program=ftlpu::decode_vxm_program_image({words.begin(),words.end()});
+        auto program=ftlpu::decode_vxm_candidate({words.begin(),words.end()});
         for(const auto &run:program.first.runs) {
           if(!run.command.columns)continue;
           for(const auto &c:run.command.columns->columns) {

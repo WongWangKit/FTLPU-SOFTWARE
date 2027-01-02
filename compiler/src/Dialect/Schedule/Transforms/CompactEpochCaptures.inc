@@ -1,7 +1,7 @@
 // A grouped weight rendezvous exposes slots in the earlier panels of
 // the same lease. Refit the complete FIFO train after pruning its unused
 // return. No transfer moves across a rendezvous. Only a serial
-// NVX2 epoch can use the alternate pair.
+// NVX3 epoch can use the alternate pair.
 #if defined(FTLPU_EXPERIMENTAL_PAGE_HOLD) && defined(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
 {
   auto compactCaptures=[&]() {

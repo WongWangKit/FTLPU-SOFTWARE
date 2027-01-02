@@ -16,7 +16,7 @@ from wan_pre_ffn_test import Graph, bf16_bits, compare, dequantized_nk, quantize
 
 
 def native_q(hidden, store, cfg, source, grid, start, tile, lanes):
-    """NVX1 FP32 gain and rsqrt, NMX2 dot order, BF16 bias output and rotary operations."""
+    """NVX3 FP32 gain and rsqrt, NMX2 dot order, BF16 bias output and rotary operations."""
     _, heads, dim, freq, theta, eps, suffix = geometry(cfg, source, grid)
     x = bf16(native_norm(hidden.numpy(), store.read(PREFIX + "norm1.weight"), eps, tile))
     codes, scales = quantize(store.read(PREFIX + "attn.to_q.weight"), tile)

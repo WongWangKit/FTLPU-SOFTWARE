@@ -99,7 +99,7 @@ int main(int argc, char** argv) try {
     }
     macroFixture.vector = plan.resident;
     for (const auto& run : macroFixture.vector.runs)
-        program << "VXM," << run.start << ",NVX1," << run.command.resident.count << ",0,0\n";
+        program << "VXM," << run.start << ",NVX3," << run.command.resident.count << ",0,0\n";
     macroFixture.load(system->icu());
     std::ofstream debug(out/"execution.log");
     std::array<std::size_t,InstructionControlUnit::kMemQueues> observed_mem{};

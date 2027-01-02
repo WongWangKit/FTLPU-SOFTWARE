@@ -24,7 +24,7 @@ H3 = ROOT / 'results/minimax_h3_fl2va_lpu_max'
 # Independent arithmetic reference for CModel kernels/native.hpp (bank 2)
 # and vxm/native_datapath.hpp (FP32 reciprocal_or_rsqrt).
 def native_rsqrt(value):
-    """Independent FP32 reference for positive normal RMS arguments on NVX1."""
+    """Independent FP32 reference for positive normal RMS arguments on NVX3."""
     if not np.all(np.isfinite(value) & (value >= np.finfo(np.float32).tiny)):
         raise ValueError('RMS reference expects positive normal FP32 arguments')
     mantissa, exponent = np.frexp(value.astype(np.float64))
@@ -120,7 +120,7 @@ def check(out, target, expected, report):
     assert not timing['host_operations'] and timing['execution_epochs'] == 1
     image, icu = out / 'actual.runtime.ftlpu', out / 'runtime_icu_programs'
     report['runtime_sha256'] = sha(image)
-    assert check_native_exports(image, icu, {'NVX1'}) > 0
+    assert check_native_exports(image, icu, {'NVX3'}) > 0
     with (icu / 'vxm_program.csv').open(newline='', encoding='utf-8-sig') as stream:
         repeats = [int(r['repeat']) for r in csv.DictReader(stream)
                    if [int(r[f'Q{i}']) for i in range(4)] == [32, 3, 0, 25]]

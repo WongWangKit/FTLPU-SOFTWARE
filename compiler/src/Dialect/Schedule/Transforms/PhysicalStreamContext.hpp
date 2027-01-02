@@ -1119,7 +1119,7 @@ public:
       return;
     }
     throw GraphSramAllocationFailure(
-        "transport cannot change precision; require an explicit NVX1 conversion at " +
+        "transport cannot change precision; require an explicit NVX3 conversion at " +
         transportPhase);
   }
   void copy(mlir::DictionaryAttr src, mlir::DictionaryAttr dst, const V &indices, const V &offsets,

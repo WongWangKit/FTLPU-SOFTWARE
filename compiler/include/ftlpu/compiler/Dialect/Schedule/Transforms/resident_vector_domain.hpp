@@ -2,7 +2,7 @@
 
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Target/lpu_target_model.hpp"
-#include "ftlpu/vxm/program.hpp"
+#include "vxm_candidate.hpp"
 #include "ftlpu/compiler/Native/resident_vector_timing.hpp"
 #include "mlir/IR/Builders.h"
 #include <algorithm>
@@ -25,7 +25,7 @@ inline ResidentVectorTiming residentVectorTiming(const target::LPUTargetModel &t
 inline void emitResidentDomain(mlir::OpBuilder& r, mlir::Location loc,
     const VxmCommand& command, int64_t columns, int64_t frame, int64_t cycle=0)
 {
-    validate_vxm_command(command);
+    validate_vxm_candidate(command);
     const auto &resident=command.resident;
     const auto &cfg=resident.config;
     mlir::OperationState state(loc,NativeVxmFramesOp::getOperationName());
@@ -49,7 +49,7 @@ inline void emitResidentDomain(mlir::OpBuilder& r, mlir::Location loc,
     if (command.columns) {
         VxmProgram image;
         image.runs.push_back({0,command,false});
-        const auto encoded=encode_vxm_program_image(image);
+        const auto encoded=encode_vxm_candidate(image);
         state.addAttribute("ftlpu.column_program",r.getDenseI32ArrayAttr(
             llvm::SmallVector<int32_t>(encoded.begin(),encoded.end())));
     }

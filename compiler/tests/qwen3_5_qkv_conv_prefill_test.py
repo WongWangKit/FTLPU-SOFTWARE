@@ -189,7 +189,7 @@ def main():
             chain = [int(word) & 31 for i, word in enumerate(words.split(','))
                      if mask & (1 << i)]
             gate_chains.append((cycle, chain))
-        # On NVX1 LUT columns 1 and 3 select exp and reciprocal.
+        # On NVX3 LUT columns 1 and 3 select exp and reciprocal.
         if not gate_chains or min(gate_chains)[1][:4] != [4, 6, 1, 6]:
             raise AssertionError('beta must lower to a continuous four-operation ALU chain')
         if not any(3 in chain and 1 in chain for _, chain in gate_chains):

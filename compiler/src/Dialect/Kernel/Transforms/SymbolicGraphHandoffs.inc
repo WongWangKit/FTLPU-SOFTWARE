@@ -1490,7 +1490,7 @@ llvm::StringRef tilePortContract(I n,I i,bool allowProjectionDirect=true,bool al
       (wordPair || shape[1]<=s.target.memory().bytes_per_word) && r.index==0 &&
       value.refs.isWholeProducer(r,value.size()))
     return "read_serial_identity";
-  // Unary NVX2 consumes the first operand exclusively on the east.
+  // Unary NVX3 consumes the first operand exclusively on the east.
   // Reuse the entire native FP32 score matrix with its true hemisphere.
   if(allowFifoIdentity && planner.columnFlash && planner.columnQK && i==0 &&
      node.inputs.size()==1 && node.function->hasAttr("ftlpu.column_rows") &&

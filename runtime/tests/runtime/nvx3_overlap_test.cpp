@@ -3,10 +3,6 @@
 #include "ftlpu/icu/instruction.hpp"
 #include "native_program_fixture.hpp"
 
-#ifndef FTLPU_EXPERIMENTAL_VXM_COLUMNS
-#error "nvx2_overlap_test requires FTLPU_EXPERIMENTAL_VXM_COLUMNS"
-#endif
-
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -38,32 +34,21 @@ void rejects(F action, const char* message)
 constexpr std::uint32_t first = 512, stop = 1536, start = 960;
 constexpr unsigned rows = 3, repeats = 2, interval = 8, issue = 37;
 
-VxmCommand columns()
+VxmCommand wave_command()
 {
-    using F = rtl::Format;
-    using O = rtl::VxmOperation;
-    using S = VxmColumnSource;
     VxmCommand c;
-    c.resident.output_each = true;
     c.resident.interval = interval;
     c.resident.count = repeats;
-    auto& p = c.columns.emplace();
-    // Both selectors use non-MXM westbound pairs. The second stream is
-    // sampled at the arrival of the internal operand on strict SR targets.
-    p.columns[2] = {true, O::Negate, {S::Stream, 15, F::Bf16},
-                    {}, F::Fp32, false, 17};
-    p.columns[4] = {true, O::Multiply, {S::Column, 2},
-                    {S::Stream, 12, F::Bf16, 0, 8}, F::Bf16, true, issue, 7};
-    if constexpr (kVxmColumnMaxDelay == 0) {
-        p.columns[2].issue = issue - 2 - (rtl::vxm_operation_cycles(O::Negate) - 1);
-        p.columns[4].rhs.delay = 0;
-    }
+    auto &w = c.groups.emplace().wave.emplace();
+    w.slots[2] = {true, 4, issue-1-rtl::vxm_operation_cycles(rtl::VxmOperation::Negate),
+                  {WaveSource::Bf16,15}};
+    w.slots[4] = {true, 3, issue, {WaveSource::Result,2}, {WaveSource::Bf16,12}, true,true,7};
     return c;
 }
 
 // Only exercise the production calendar and the binary ISA. The compute
 // images are independent resource probes, not an executable device task.
-BinaryProgram candidate(bool with_legacy, std::uint32_t second = start)
+BinaryProgram candidate(bool with_local, std::uint32_t second = start)
 {
     BinaryProgram p;
     p.common_barrier_protocol = true;
@@ -74,10 +59,10 @@ BinaryProgram candidate(bool with_legacy, std::uint32_t second = start)
                    {"c2c.window.binding:0.page:1", 1280, stop}};
     p.native_compute_images.push_back(ftlpu::test::parameter_image(0, 64));
     VxmProgram v;
-    if (with_legacy)
+    if (with_local)
         v = decode_vxm_program_image(ftlpu::test::vector_image({96}).words).first;
-    v.runs.push_back({240, columns(), false});
-    v.runs.push_back({second, columns(), true});
+    v.runs.push_back({240, wave_command(), false});
+    v.runs.push_back({second, wave_command(), true});
     p.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
                                        encode_vxm_program_image(v, rows)});
     return p;
@@ -89,22 +74,22 @@ void test_epochs()
     const auto cuts = mixed_page_floors(p);
     require(native_page_overlap_supported(p) && cuts.size() == 2 &&
             cuts.at(first) == 0 && cuts.at(stop) == first + 1,
-            "timed-only NVX2 intervals must retain both ordinary early cuts");
+            "timed-only NVX3 intervals must retain both ordinary early cuts");
 
-    const auto mixed = candidate(true);
-    const auto floors = mixed_page_floors(mixed);
-    require(floors.size() == 2 && floors.at(first) == first &&
-            floors.at(stop) == first + 1, "NVX2 erased the earlier NVX1 fence");
-    const CommonOverlapCalendar calendar(mixed);
+    rejects([] { candidate(true); }, "mixed local and wave store accepted");
+    auto local = p;
+    local.native_compute_images.back() = ftlpu::test::vector_image({96});
+    const CommonOverlapCalendar blocked(local);
     const std::array<std::size_t, 1> q{InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
-    const auto serial = calendar.select(first, 0, q);
-    require(serial.launch == first, "backpressured NVX1 interval launched early");
-    calendar.validate(first, first, q, serial.streams);
-    rejects([&] { calendar.validate(first - 1, first, q, serial.streams); },
-            "loader accepted forged NVX1 early transfer");
+    const auto serial = blocked.select(first, 0, q);
+    require(serial.launch == first, "backpressured NVX3 local interval launched early");
+    blocked.validate(first, first, q, serial.streams);
+    rejects([&] { blocked.validate(first - 1, first, q, serial.streams); },
+            "loader accepted forged local early transfer");
+    const CommonOverlapCalendar calendar(p);
     const auto early = calendar.select(stop, 0, q);
     require(early.launch == first + 1 && !early.streams.empty(),
-            "NVX2 did not resume after the actual stop");
+            "NVX3 did not resume after the actual stop");
     calendar.validate(early.launch, stop, q, early.streams);
     rejects([&] { calendar.validate(first, stop, q, early.streams); },
             "next lease started before the previous stop retired");
@@ -123,10 +108,10 @@ void test_fp32_lease()
     auto& image = p.native_compute_images.back();
     auto [program, tokens] = decode_vxm_program_image(image.words);
     for (auto& run : program.runs) {
-        auto& cols = run.command.columns->columns;
-        cols[2].lhs = {VxmColumnSource::Stream, 0, rtl::Format::Fp32};
-        cols[4].output = rtl::Format::Fp32;
-        cols[4].output_pair = 4;
+        auto& cols = run.command.groups->wave->slots;
+        cols[2].lhs = {WaveSource::Fp32, 0};
+        cols[4].bf16 = false;
+        cols[4].destination = 4;
     }
     image.words = encode_vxm_program_image(program, tokens);
     const CommonOverlapCalendar calendar(p);
@@ -145,25 +130,25 @@ void test_tail()
 {
     const auto p = candidate(false);
     const auto guard = common_compute_drain_guard(p.hardware);
-    const auto result = issue + rtl::vxm_operation_cycles(rtl::VxmOperation::Multiply) - 1;
+    const auto result = wave_command().groups->wave->last(1, interval);
     const auto last = result + (rows * repeats - 1) * interval;
     bool seen = false;
     visit_native_issue_windows(p, [&](const char* kind, auto, auto begin, auto end) {
         if (begin != start) return;
-        require(std::string_view(kind) == "NVX2" && end == start + last,
-                "NVX2 capacity or per-token result latency omitted");
+        require(std::string_view(kind) == "NVX3" && end == start + last,
+                "NVX3 capacity or per-token result latency omitted");
         seen = true;
     });
-    require(seen, "no timed NVX2 reservation in the second epoch");
+    require(seen, "no timed NVX3 reservation in the second epoch");
     const auto unsafe = static_cast<std::uint32_t>(stop - guard - last);
     require(native_page_overlap_supported(candidate(false, unsafe - 1)),
-            "last legal NVX2 result was rejected");
+            "last legal NVX3 result was rejected");
     require(!native_page_overlap_supported(candidate(false, unsafe)),
-            "NVX2 result touched the drain guard");
+            "NVX3 result touched the drain guard");
     require(!native_page_overlap_supported(candidate(false, stop)),
-            "NVX2 command issued on a page stop");
+            "NVX3 command issued on a page stop");
     require(!native_page_overlap_supported(candidate(false, stop + 8)),
-            "NVX2 command issued on a same-stop consumer");
+            "NVX3 command issued on a same-stop consumer");
     auto preload = p;
     preload.weight_page_uses.front().runtime_prefetch = false;
     require(!native_page_overlap_supported(preload), "startup load used as actual cut");
@@ -174,10 +159,10 @@ void test_terminal_ports()
     auto p = candidate(false);
     auto& image = p.native_compute_images.back();
     auto v = decode_vxm_program_image(image.words).first;
-    auto tail = columns();
+    auto tail = wave_command();
     // W20/21 occurs exclusively in the suffix. W30/31 is also used in
     // the paged prefix and must remain excluded from an early lease.
-    tail.columns->columns[4].rhs.index = 10;
+    tail.groups->wave->slots[4].rhs.index = 10;
     v.runs.push_back({stop + 128, tail, false});
     image.words = encode_vxm_program_image(v, rows);
     require(mixed_page_floors(p).size() == 2, "missing terminal stop proof");
@@ -279,10 +264,10 @@ void test_frozen_leases()
             "frozen cut accepted without a lease");
     malformed = p;
     malformed.native_compute_images.back() = ftlpu::test::vector_image({240});
-    require(!frozen_page_program(malformed), "NVX1-only task enabled HOLD");
+    require(!frozen_page_program(malformed), "NVX3 local-only task enabled HOLD");
     malformed = p;
     malformed.native_compute_images.back() = candidate(false, stop - 1).native_compute_images.back();
-    require(!native_page_overlap_supported(malformed), "NVX2 crossed a frozen cut");
+    require(!native_page_overlap_supported(malformed), "NVX3 crossed a frozen cut");
 
     const auto add = [&](unsigned slice, unsigned cycle, bool delay3) {
         const auto q = InstructionControlUnit::mem_queue(Hemisphere::East, slice, 0);
@@ -398,14 +383,13 @@ void test_timed_drained_leases()
     auto p = candidate(false);
     auto& image = p.native_compute_images.back();
     auto [program, tokens] = decode_vxm_program_image(image.words);
-    auto& graph = program.runs.back().command.columns.emplace();
+    auto& graph = program.runs.back().command.groups.emplace().wave.emplace();
     for (unsigned i = 0; i < 4; ++i)
-        graph.columns[i] = {true, rtl::VxmOperation::Add,
-            {VxmColumnSource::Stream, 4 * i, rtl::Format::Fp32},
-            {VxmColumnSource::Stream, 4 * i + 2, rtl::Format::Fp32},
-            rtl::Format::Bf16, true, issue, i};
+        graph.slots[2*i] = {true, 1, issue,
+            {WaveSource::Fp32, 4 * i}, {WaveSource::Fp32, 4 * i + 2},
+            true, true, i};
     image.words = encode_vxm_program_image(program, tokens);
-    const auto release = start + vxm_column_last_result(graph, rows * repeats, interval)
+    const auto release = start + graph.last(rows * repeats, interval)
                        + common_compute_drain_guard(p.hardware);
     const CommonOverlapCalendar calendar(p);
     std::vector<std::size_t> queues;
@@ -458,12 +442,12 @@ void test_timed_drained_leases()
         delayed.validate(tail + guard, stop, queues, dst);
         delayed.validate(after.launch, stop, queues, opposite);
     }
-    auto mixed = candidate(true);
-    auto legacy = decode_vxm_program_image(mixed.native_compute_images.back().words).first;
-    legacy.runs.back() = program.runs.back();
-    mixed.native_compute_images.back().words = encode_vxm_program_image(legacy, tokens);
-    require(CommonOverlapCalendar(mixed).select(stop, 0, queues).launch == stop,
-            "NVX1 stall treated as a fixed latency");
+    auto local = p;
+    local.native_compute_images.back() = ftlpu::test::vector_image({96, start});
+    require(!native_page_overlap_supported(local), "two local epochs enabled overlap");
+    local.native_compute_images.back() = ftlpu::test::vector_image({start});
+    require(CommonOverlapCalendar(local).select(stop, 0, queues).launch == stop,
+            "NVX3 local stall treated as a fixed latency");
 
     const auto last = stop - common_compute_drain_guard(p.hardware) - 1;
     const auto bits = isa::encode_mem_instruction(
@@ -497,21 +481,20 @@ void test_full_width_frozen_lease()
     auto& image = p.native_compute_images.back();
     auto [program, tokens] = decode_vxm_program_image(image.words);
     auto& frame = program.runs.back().command;
-    auto& graph = frame.columns.emplace();
+    auto& graph = frame.groups.emplace().wave.emplace();
     for (unsigned i = 0; i < 4; ++i)
-        graph.columns[i] = {true, rtl::VxmOperation::Add,
-            {VxmColumnSource::Stream, 4 * i, rtl::Format::Fp32},
-            {VxmColumnSource::Stream, 4 * i + 2, rtl::Format::Fp32},
-            rtl::Format::Bf16, true, issue, i};
+        graph.slots[2*i] = {true, 1, issue,
+            {WaveSource::Fp32, 4 * i}, {WaveSource::Fp32, 4 * i + 2},
+            true, true, i};
     image.words = encode_vxm_program_image(program, tokens);
-    const auto release = start + vxm_column_last_result(graph, rows * repeats, interval)
+    const auto release = start + graph.last(rows * repeats, interval)
                        + common_compute_drain_guard(p.hardware);
     const CommonOverlapCalendar calendar(p);
     const std::array<std::size_t, 1> port{InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
     auto prior = calendar.select(first, 0, port);
     require(prior.launch == 0, "later full-width reduction blocked an earlier page");
     auto lease = calendar.select(stop, 0, port);
-    require(lease.launch == release && !lease.streams.empty(), "wrong full-width NVX2 release");
+    require(lease.launch == release && !lease.streams.empty(), "wrong full-width NVX3 release");
     calendar.validate(lease.launch, stop, port, lease.streams);
     rejects([&] { calendar.validate(lease.launch - 1, stop, port, lease.streams); },
             "full-width frame lost the final propagation guard");
@@ -623,7 +606,7 @@ int main(int argc, char** argv) try {
         inspect_page_leases(argv[1]);
         return 0;
     }
-    require(argc == 1, "usage: nvx2_overlap_test [task0.ftlpu]");
+    require(argc == 1, "usage: nvx3_overlap_test [task0.ftlpu]");
     test_epochs();
     test_fp32_lease();
     test_tail();
@@ -633,7 +616,7 @@ int main(int argc, char** argv) try {
     test_frozen_fifo();
     test_timed_drained_leases();
     test_full_width_frozen_lease();
-    std::cout << "NVX2 mixed overlap proof passed\n";
+    std::cout << "NVX3 mixed overlap proof passed\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

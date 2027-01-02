@@ -1,3 +1,4 @@
+#include "ftlpu/compiler/Dialect/Schedule/IR/native_vxm_command.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/Transforms/device_schedule.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/schedule_dialect.hpp"
 #include "ftlpu/compiler/Dialect/Schedule/IR/native_mxm_programs.hpp"
@@ -270,36 +271,15 @@ private:
                 op.getCycle() + std::max(writeLast, readLast) + 1);
         }
         if (auto op = llvm::dyn_cast<schedule::NativeVxmFramesOp>(operation)) {
-            if (operation->hasAttr("ftlpu.group_program")) {
-#ifdef FTLPU_EXPERIMENTAL_VXM_GROUPS
-                try {
-                    auto a=operation->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.group_program");
-                    auto count=operation->getAttrOfType<mlir::IntegerAttr>("resident_count");
-                    auto ii=operation->getAttrOfType<mlir::IntegerAttr>("resident_interval");
-                    if (!a || !count || !ii || op.getFrames()!=1 || op.getActiveMask() ||
-                        op.getGlobalWord() || operation->hasAttr("ftlpu.column_program"))
-                        throw std::invalid_argument("invalid NVX3 domain");
-                    auto data=a.asArrayRef();
-                    auto [p,rows]=decode_vxm_program_image(std::vector<uint32_t>(data.begin(),data.end()));
-                    if (rows!=1 || p.runs.size()!=1 || p.runs[0].start || p.runs[0].per_token ||
-                        !p.runs[0].command.groups || !p.runs[0].command.groups->wave)
-                        throw std::invalid_argument("invalid NVX3 wave");
-                    const auto &c=p.runs[0].command;
-                    if (count.getInt()!=c.resident.count || ii.getInt()!=c.resident.interval ||
-                        op.getFrameInterval()<=c.groups->wave->last(c.resident.count,c.resident.interval)+hw::kTileRows)
-                        throw std::invalid_argument("inconsistent NVX3 drain");
-                    return reserveInterval(operation,"vxm",op.getCycle(),op.getCycle()+op.getFrameInterval());
-                } catch (const std::exception &e) {
-                    operation->emitError(e.what());
-                    return mlir::WalkResult::interrupt();
-                }
-#else
-                operation->emitError("NVX3 group target required");
+            try {
+                const auto command = schedule::native_vxm_command(op);
+                if (command.groups)
+                    return reserveInterval(operation, "vxm", op.getCycle(), op.getCycle()+op.getFrameInterval());
+            } catch (const std::exception &e) {
+                operation->emitError(e.what());
                 return mlir::WalkResult::interrupt();
-#endif
             }
-            // An NVX1 frame configures the entire vector unit. Only the
-            // outer frames launch commands. The resident repeat stays local.
+            // Local resident frames obey the controller's ready handshake.
             return reserve(operation, "vxm", op.getCycle(), op.getFrames(), op.getFrameInterval());
         }
         if (auto op = llvm::dyn_cast<schedule::SxmOp>(operation)) {

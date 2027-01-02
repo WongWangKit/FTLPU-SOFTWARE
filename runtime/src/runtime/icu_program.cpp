@@ -88,7 +88,7 @@ void validate_compute_queue_format(const QueueProgram& queue)
         (!hw::config::kSxmUseFifo || queue.kind != QueueKind::SxmTranspose))
         throw std::invalid_argument("packed SXM requires a FIFO transpose queue");
     // The dedicated TOPK opcode still enters the native Top-K controller
-    // through queue 0. Ordinary ALU packets must be lowered to NVX1.
+    // through queue 0. Ordinary ALU packets must be lowered to NVX3.
     if (queue.kind == QueueKind::Vxm && queue.index == VxmTopKInstruction::queue &&
         !queue.packed_macro_imem && std::ranges::any_of(queue.commands, is_vxm_topk_command) &&
         std::ranges::all_of(queue.commands, [](const QueueCommand& cmd) {
@@ -99,7 +99,7 @@ void validate_compute_queue_format(const QueueProgram& queue)
         return;
     if (is_mxm_queue(queue.kind) || queue.kind == QueueKind::Vxm)
         throw std::invalid_argument("legacy " + queue_name(queue.kind, queue.index) +
-            " requires lowering to " + (queue.kind == QueueKind::Vxm ? "NVX1" : "NMX2"));
+            " requires lowering to " + (queue.kind == QueueKind::Vxm ? "NVX3" : "NMX2"));
 }
 
 IcuLocation queue_location(QueueKind kind, std::size_t queueIndex)

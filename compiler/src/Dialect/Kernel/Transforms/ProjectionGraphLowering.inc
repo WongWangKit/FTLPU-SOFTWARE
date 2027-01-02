@@ -674,7 +674,7 @@ Tensor lowerProjection(const std::string &name, const Tensor &input,
       const auto &bandWeight=slicedWeight ? *slicedWeight : weight;
       Tensor bandOutput=output;
       bandOutput.shape={m,storedWidth};
-      // An NVX1 add drains into the opposite MEM hemisphere. Pack
+      // An NVX3 add drains into the opposite MEM hemisphere. Pack
       // each W8 page (and its scales) in the incoming sum's physical order.
       // Select the first order so the final sum has the ordinary output ABI.
       bool reversed=!keepAcc && ((k+groupK-1)/groupK-1)%2!=0;

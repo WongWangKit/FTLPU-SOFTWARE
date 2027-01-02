@@ -59,7 +59,7 @@ void compactResidentPageCuts() {
     auto data=packet->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.column_program");
     if(!data)return false;
     auto words=data.asArrayRef();
-    auto program=ftlpu::decode_vxm_program_image({words.begin(),words.end()});
+    auto program=ftlpu::decode_vxm_candidate({words.begin(),words.end()});
     if(program.first.runs.size()!=1 || program.second!=1)return false;
     const auto &run=program.first.runs.front();
     if(!run.command.columns || run.start || run.per_token ||

@@ -14,7 +14,7 @@ I terminalPageGuard=0;
 // physical port in the replacement can be proven from the linked schedule.
 void fuseTerminalPageSums() {
 #ifdef FTLPU_EXPERIMENTAL_VXM_FP32_IO
-  // A BF16-only NVX2 header must fail at build time if this option is requested.
+  // A BF16-only NVX3 header must fail at build time if this option is requested.
   static_assert(requires { ftlpu::vxm_column_pairs(ftlpu::rtl::Format::Fp32); });
   using Op=mlir::Operation*;
   using End=fc::target::StreamEndpoint;
@@ -99,7 +99,7 @@ void fuseTerminalPageSums() {
   auto addr=[](Op p){return integer(p,"address");};
   auto stream=[](Op p){return integer(p,"packed_stream");};
   auto read=[](Op p){return p->getAttrOfType<mlir::StringAttr>("opcode").getValue()=="read";};
-  // Retain the exact linked byte planes. The original NVX1 chain changes
+  // Retain the exact linked byte planes. The original NVX3 chain changes
   // hemisphere at every operation, including the last RNE conversion.
   using Key4=std::tuple<I,I,I,I>; // node, physical side, head, operand (2=output)
   std::map<Key4,std::vector<Op>> planes;
@@ -270,7 +270,7 @@ void fuseTerminalPageSums() {
       cmd.resident.count=count;
       cmd.resident.interval=1;
       cmd.columns=graph;
-      ftlpu::validate_vxm_command(cmd);
+      ftlpu::validate_vxm_candidate(cmd);
       f.interval=ftlpu::vxm_column_last_result(graph,count,1)+sl+1;
       I earliest=begin;
       for(auto &t:f.transfers)earliest=std::max(earliest,freeAt[port(t.original)]-t.at);
@@ -291,7 +291,7 @@ void fuseTerminalPageSums() {
           }
           prev.cmd.resident.count+=count;
           prev.interval+=count;
-          ftlpu::validate_vxm_command(prev.cmd);
+          ftlpu::validate_vxm_candidate(prev.cmd);
           now+=count;
           continue;
         }

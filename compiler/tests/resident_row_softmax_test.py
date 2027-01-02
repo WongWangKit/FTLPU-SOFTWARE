@@ -86,7 +86,7 @@ def main():
         assert timing['host_operations'] == 0 and timing['execution_epochs'] == 1
         image = out / 'actual.runtime.ftlpu'
         report['runtime_sha256'] = sha(image)
-        assert check_native_exports(image, out / 'runtime_icu_programs', {'NVX1'}) > 0
+        assert check_native_exports(image, out / 'runtime_icu_programs', {'NVX3'}) > 0
         topo = meta['topology']
         lanes = topo['tiles_per_slice'] * topo['lanes_per_tile']
         usage = report['utilization'] = measure_model_compute(

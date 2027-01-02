@@ -7,7 +7,7 @@ template<class F> void rejects(F validate)
 {
     try { validate(); }
     catch (const std::invalid_argument&) { return; }
-    throw std::runtime_error("invalid NVX1 command accepted");
+    throw std::runtime_error("invalid NVX3 command accepted");
 }
 
 int main() try
@@ -27,12 +27,12 @@ int main() try
     const auto [decoded, rows] = decode_vxm_program_image(words);
     if (rows != 1 || decoded.runs.size() != 2 || encode_vxm_program_image(decoded, rows) != words ||
         decoded.runs[1].start != 1024 || decoded.runs[0].command.resident.count != 32)
-        throw std::runtime_error("NVX1 launch or repeat changed");
-    if (!(words[2] & kVxmDictionary) || words.size() != 31)
+        throw std::runtime_error("NVX3 launch or repeat changed");
+    if (!(words[2] & kVxmDictionary) || words.size() != 7 + kLocalWords)
         throw std::runtime_error("expected one shared template and an outer run");
     const auto plain = encode_plain_vxm_image(program);
-    if (plain.size() != 53 || encode_plain_vxm_image(decode_vxm_program_image(plain).first) != plain)
-        throw std::runtime_error("legacy NVX1 changed");
+    if (plain.size() != 5 + 2 * kLocalWords || encode_plain_vxm_image(decode_vxm_program_image(plain).first) != plain)
+        throw std::runtime_error("plain NVX3 changed");
     VxmProgramQueue queue;
     queue.install_image(words);
     queue.launch();
@@ -49,7 +49,7 @@ int main() try
         rejects([&] { queue.install_image(invalid); });
     }
     auto wrongId = words;
-    wrongId[29] |= 1u;
+    wrongId[wrongId.size()-2] |= 1u;
     rejects([&] { queue.install_image(wrongId); });
     auto bad = words;
     bad.pop_back();
@@ -63,7 +63,7 @@ int main() try
     invalid = command;
     invalid.resident.output_each = true;
     rejects([&] { validate_vxm_command(invalid); });
-    std::cout << "NVX1 sequential command validation passed\n";
+    std::cout << "NVX3 sequential command validation passed\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

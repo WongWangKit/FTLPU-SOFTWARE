@@ -4,14 +4,14 @@ project(FTLPU_SOFTWARE LANGUAGES CXX)
 
 option(FTLPU_EXPERIMENTAL_PAGE_HOLD
     "Clock-enable compute independently during a synchronized weight transfer" OFF)
-if(FTLPU_EXPERIMENTAL_PAGE_HOLD AND NOT (FTLPU_EXPERIMENTAL_VXM_COLUMNS AND FTLPU_EXPERIMENTAL_VXM_FP32_IO))
-    message(FATAL_ERROR "Page hold requires the NVX2 FP32 experiment")
-endif()
-
-option(FTLPU_EXPERIMENTAL_VXM_COLUMNS "Build the explicit column VXM extension" OFF)
-if(FTLPU_EXPERIMENTAL_VXM_COLUMNS)
-    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_COLUMNS=1)
-endif()
+# Column expressions exist solely during Schedule construction.
+# All executable programs use NVX3, including backpressured local streams.
+set(FTLPU_EXPERIMENTAL_VXM_GROUPS ON)
+set(FTLPU_EXPERIMENTAL_VXM_COLUMNS ON)
+set(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL ON)
+set(FTLPU_EXPERIMENTAL_VXM_FP32_IO ON)
+add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_GROUPS=1
+    FTLPU_EXPERIMENTAL_VXM_COLUMNS=1 FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL=1)
 
 option(FTLPU_ENABLE_ADDRESS_SANITIZER
     "Instrument FTLPU compiler and runtime targets with AddressSanitizer" OFF)
@@ -33,31 +33,6 @@ set(FTLPU_CMODEL_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/../FTLPU-CMODEL"
     CACHE PATH
     "Path to the FTLPU-CMODEL repository")
-
-option(FTLPU_EXPERIMENTAL_VXM_GROUPS "Compile NVX3 group schedules with a matching CModel" OFF)
-if(FTLPU_EXPERIMENTAL_VXM_GROUPS)
-    if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS OR NOT FTLPU_EXPERIMENTAL_VXM_FP32_IO OR
-       NOT EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/vxm/group_wave.hpp")
-        message(FATAL_ERROR "NVX3 requires the group-capable CModel")
-    endif()
-    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_GROUPS=1)
-endif()
-
-option(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL "NVX2 independent EXP/RCP/RSQRT/LOG on all 16 columns" OFF)
-if(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL)
-    if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS OR NOT EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/vxm/column_lut.hpp")
-        message(FATAL_ERROR "All-column special functions require NVX2 and a matching CModel checkout")
-    endif()
-    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_ALL_SPECIAL=1)
-endif()
-
-option(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT "Separate NVX2 EXP and reciprocal banks for columns 8-15" OFF)
-if(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT)
-    if(NOT FTLPU_EXPERIMENTAL_VXM_COLUMNS OR NOT EXISTS "${FTLPU_CMODEL_DIR}/include/ftlpu/vxm/column_lut.hpp")
-        message(FATAL_ERROR "Dual LUT requires NVX2 and a matching CModel checkout")
-    endif()
-    add_compile_definitions(FTLPU_EXPERIMENTAL_VXM_DUAL_LUT=1)
-endif()
 
 set(FTLPU_HARDWARE_CONFIG
     "${FTLPU_CMODEL_DIR}/config/ftlpu-lpu32.json"

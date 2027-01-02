@@ -47,7 +47,7 @@ public:
         const auto cycle = cycle_offset_ + local_cycle;
         return cycle >= window_begin_ && cycle < window_end_;
     }
-    // Include one guard edge on either side for backend and NVX1 handshakes.
+    // Include one guard edge on either side for backend and NVX3 handshakes.
     bool sample_native_at(std::int64_t local_cycle) const noexcept {
         const auto cycle = cycle_offset_ + local_cycle;
         return cycle >= window_begin_ - 1 && cycle <= window_end_;

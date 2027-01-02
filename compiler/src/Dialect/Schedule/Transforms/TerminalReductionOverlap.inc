@@ -81,13 +81,13 @@ void compactTerminalReductionTail() {
     }
     auto raw=image(a->command).asArrayRef();
     try {
-      auto [program,rows]=ftlpu::decode_vxm_program_image({raw.begin(),raw.end()});
+      auto [program,rows]=ftlpu::decode_vxm_candidate({raw.begin(),raw.end()});
       if(rows!=1 || program.runs.size()!=1 || program.runs.front().per_token)return;
       auto &cmd=program.runs.front().command;
       if(!cmd.columns || cmd.resident.count!=n || cmd.resident.interval!=1)return;
       cmd.resident.count=2*n;
       I interval=ftlpu::vxm_column_last_result(*cmd.columns,2*n,1)+skew+2;
-      auto data=ftlpu::encode_vxm_program_image(program);
+      auto data=ftlpu::encode_vxm_candidate(program);
       joined.push_back({a,b,s.b.getDenseI32ArrayAttr(llvm::ArrayRef<int32_t>(
           reinterpret_cast<const int32_t *>(data.data()),data.size())),2*n,interval});
     } catch(const std::invalid_argument &) {return;}
@@ -183,7 +183,7 @@ void compactTerminalReductionTail() {
     std::vector<Run> plan;
     auto frame=[&](Packet &p,I time,I rows) {
       auto raw=image(p.command).asArrayRef();
-      auto [program,numRows]=ftlpu::decode_vxm_program_image({raw.begin(),raw.end()});
+      auto [program,numRows]=ftlpu::decode_vxm_candidate({raw.begin(),raw.end()});
       if(numRows!=1 || program.runs.size()!=1 || program.runs.front().per_token ||
          program.runs.front().start!=0 || rows>ftlpu::kVxmResidentMaxCount)return false;
       auto &cmd=program.runs.front().command;
@@ -191,7 +191,7 @@ void compactTerminalReductionTail() {
          cmd.resident.count!=integer(p.command,"resident_count"))return false;
       cmd.resident.count=rows;
       I span=ftlpu::vxm_column_last_result(*cmd.columns,rows,1)+skew+2;
-      auto data=ftlpu::encode_vxm_program_image(program);
+      auto data=ftlpu::encode_vxm_candidate(program);
       auto bits=s.b.getDenseI32ArrayAttr(llvm::ArrayRef<int32_t>(
           reinterpret_cast<const int32_t *>(data.data()),data.size()));
       plan.push_back({&p,time,rows,span,bits});

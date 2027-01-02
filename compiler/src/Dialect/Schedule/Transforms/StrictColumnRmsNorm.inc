@@ -6,7 +6,7 @@
                    return step.getKind()=="rsqrt";
                })) {
         if (binary || reduce || count!=1 || !lhs.both || !x.getElementType().isF32() || z!=x)
-            return first.emitError("invalid NVX2 RMS factor geometry");
+            return first.emitError("invalid NVX3 RMS factor geometry");
         // Match the SSA edges as well as the opcodes. In particular the
         // first multiply is seed * variance, followed by * seed.
         const char *kinds[]={"multiply","add","rsqrt","multiply",
@@ -15,13 +15,13 @@
             auto step=ops[i];
             if (step.getKind()!=kinds[i] || step.getReduce() ||
                 step.getLhs()!=prior || step.getResult().getType()!=x)
-                return step.emitError("invalid NVX2 RMS factor chain");
+                return step.emitError("invalid NVX3 RMS factor chain");
             if (i==3 || i==4 || i==7) {
                 auto src=ops[i==3 ? 1 : 2];
                 if (step.getUseImmediate() || step.getRhs()!=src.getResult())
-                    return step.emitError("invalid NVX2 RMS correction input");
+                    return step.emitError("invalid NVX3 RMS correction input");
             } else if (i!=2 && !step.getUseImmediate()) {
-                return step.emitError("expected NVX2 RMS factor constant");
+                return step.emitError("expected NVX3 RMS factor constant");
             }
             prior=step.getResult();
         }

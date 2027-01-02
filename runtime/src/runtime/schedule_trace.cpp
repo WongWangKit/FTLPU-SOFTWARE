@@ -149,7 +149,7 @@ EventDescription describe(const QueueProgram& queue, const QueueCommand& command
                    << " k=" << instruction.k << " mask=" << instruction.has_mask;
             return {"VXM.TOPK", detail.str()};
         }
-        throw std::invalid_argument("expected NVX1 program storage");
+        throw std::invalid_argument("expected NVX3 program storage");
     }
     case QueueKind::SxmTranspose:
         if (induction_target != IcuInductionTarget::None

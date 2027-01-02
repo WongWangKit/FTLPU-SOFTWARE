@@ -13,14 +13,16 @@
 
 ## 选择与执行
 
-- 构建时显式开启 `FTLPU_EXPERIMENTAL_VXM_GROUPS`，要求相同 CModel 和已开启的 COLUMNS、FP32_IO。本文的两个候选还要开启 ALL_SPECIAL 与 PAGE_HOLD。默认关闭分组选项。NVX1 继续走原生路径。已有 NVX2 镜像仍可由启用了列支持的运行器装载。新指令要求重编译并使用支持独立组的分支。
+- 现行目标统一生成 NVX3。本地流与独立组共用物理槽位。早期的列描述仅在排程中表达候选，不能装载到 ICU。旧 NVX1、NVX2 二进制须重新编译。
 - 复用公共 PyTorch 导出和 C++ Plan、Tensor、Stream。权重、物理输入摘要、量化网格、MXM 布局和分页策略保持相同。Stream 到 Schedule 先利用已有向量链候选的运算依赖和端口绑定。完成跨区域融合后，[GroupSchedule.inc](../src/Dialect/Schedule/Transforms/GroupSchedule.inc) 在同一个 pass 中把这些候选映射到分组。独立重放时只需要绑定后的 Stream 和目标。
 - [GroupBinding.hpp](../src/Dialect/Schedule/Transforms/GroupBinding.hpp) 依据物理距离、每组输入输出宽度和各槽占用选择组。Gate 原值可随 FP32 运算链传给乘法器，省去列首尾回送。若相邻的两个等长点运算从相反半区取数，槽位、MEM、SR 和写回对互不冲突，可以合并发射。同侧写回为第二条链分配独立输出对。不能合法合并的链各自发令。多行反馈只把末行写回 MEM。
 - 读请求边沿为发射拍减采样寄存器和实际 SR 距离。写回边沿为退休拍加实际 SR 距离。编译器据此重排各字节平面的 MEM 域，通过相邻队列及同号流的时间差约束保留顺序。若 MEM 在 VXM 结果到达写回列前向同一方向、同一字节注入数据，按该注入列的抵达时间做互斥。delay3 读请求相对普通写回每 SL 多两拍，截止时间覆盖最后一个 SL。非向量域固定。队列预留一次完整的取指和蓄水池填充，允许准入前瞻与发射重叠。物理队列限制保持原值，以实际 raw Macro 校验和 CModel 为准。这里没有重新优化 MXM、分页或后继的全部时间表，局部并行带来的空闲时间可能被矩阵运算或外存覆盖。
 - `ftlpu-verify-schedule` 验证组图、发射时间、行流、反馈和命令排空。Schedule 到 Command 只做已绑定字段的一致性检查与编码。独立组镜像使用按首次出现顺序编号的模板。头、运行记录、模板内容和引用均计入 6144 个 32 位字上限。非法混排、超限、未解析源和无解时序会失败。
 - 运行时按独立组最后一个外部结果检查全 SL 排空。暂停换页仅用于具备一拍 HOLD 窗口、传输重叠协议和匹配 SR/MEM 租约的指令。C2C 端口检查覆盖两侧同号字节的并集。实际执行使用 `resident_stage_pair_runner --package`。导出 `actual.runtime.ftlpu` 和预执行镜像，`vxm_program.csv` 索引物理字，`vxm_groups.csv` 列出各槽的采样、发射、退休、舍入及目的端。
 
-## 同条件复现
+## 早期双版本实验复现（历史分支）
+
+下列构建开关和测试名仅适用于原实验版本。当前分支的目标配置、旧版基线工作树和实测命令见 [NVX3 统一回归](../../model_status/reviews/nvx3-only.md)。
 
 在 SOFTWARE 临时工作树根目录运行。假定已设置 MSVC x64、Ninja、MLIR、LLVM、Python 前端依赖，`$cm` 为 CModel 临时工作树的绝对路径。基线使用同一配置、关闭 GROUPS，只生成原列程序。本轮留存的基线是在接入分组映射前构建，使用原 NVX2 编码器与执行器。默认 MAX 的通道配置和 FLAT 外存与早先的 DMA 深度 32、BANKED 实验不同。
 

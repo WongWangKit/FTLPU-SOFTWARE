@@ -532,13 +532,13 @@ void test_native_overlap_prefix()
     program.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
         encode_vxm_program_image(VxmProgram{{{320, command, true}}}, 3)});
     require(first_native_issue(program) == 320 && !native_prefix_covers_pages(program),
-        "earlier zero-based NVX1 admission did not constrain the mixed program");
-    require(!native_page_overlap_supported(program), "mixed program borrowed an unproved NVX1 tail");
+        "earlier zero-based NVX3 admission did not constrain the mixed program");
+    require(!native_page_overlap_supported(program), "mixed program borrowed an unproved NVX3 tail");
     std::uint64_t vxmLast = 0;
     visit_native_issue_windows(program, [&](const char* name, auto, auto, auto last) {
-        if (std::string(name) == "NVX1") vxmLast = last;
+        if (std::string(name) == "NVX3") vxmLast = last;
     });
-    require(vxmLast == 340, "NVX1 per-token repeat interval lost");
+    require(vxmLast == 340, "NVX3 per-token repeat interval lost");
     const CommonOverlapCalendar mixed(program);
     mixed.validate(lease.launch, 320, queues, lease.streams);
     require(rejects([&]{ mixed.validate(lease.launch, 512, queues, lease.streams); }),
@@ -550,19 +550,19 @@ void test_native_overlap_prefix()
     suffix.native_compute_images.push_back({NativeComputeImage::Kind::Vxm, 0,
         encode_vxm_program_image(VxmProgram{{{1728, command, true}}}, 3)});
     require(!native_prefix_covers_pages(suffix) && native_page_overlap_supported(suffix),
-        "a later NVX1 command prevented a drained NMX2 page lease");
+        "a later NVX3 command prevented a drained NMX2 page lease");
     const CommonOverlapCalendar prefix(suffix);
     const auto mixed_refill = prefix.select(1536, 1024, queues);
     require(mixed_refill.launch == refill.launch && mixed_refill.streams == refill.streams,
-        "a later NVX1 command changed the prefix lease");
+        "a later NVX3 command changed the prefix lease");
     prefix.validate(mixed_refill.launch, 1536, queues, mixed_refill.streams);
     require(rejects([&]{ prefix.validate(mixed_refill.launch, 1536, queues, result); }),
         "mixed prefix transport borrowed an MXM result");
     require(rejects([&]{ (void)prefix.select(end, 0, queues); }),
-        "inferred a terminal fence from a backpressured NVX1 tail");
+        "inferred a terminal fence from a backpressured NVX3 tail");
     // Preserve the original inclusive boundary for a page that is ready
     // before *any* native instruction is issued. Only new interior stops
-    // require the stricter pre-NVX1 proof.
+    // require the stricter pre-NVX3 proof.
     auto boundary = program;
     boundary.native_compute_images.back().words =
         encode_vxm_program_image(VxmProgram{{{512, command, true}}}, 3);
@@ -572,9 +572,9 @@ void test_native_overlap_prefix()
     at_stop.native_compute_images.back().words =
         encode_vxm_program_image(VxmProgram{{{1536, command, true}}}, 3);
     require(!native_page_overlap_supported(at_stop),
-        "NVX1 admission coincident with the final rendezvous was accepted");
+        "NVX3 admission coincident with the final rendezvous was accepted");
     require(rejects([&]{ (void)CommonOverlapCalendar(at_stop).select(1536, 1024, queues); }),
-        "mixed calendar ignored the first NVX1 command");
+        "mixed calendar ignored the first NVX3 command");
     // Same-C uses on both hemispheres. The first interval contains an
     // untimed vector epoch. The second may borrow only non-MXM ports.
     auto alternating = suffix;
@@ -589,10 +589,10 @@ void test_native_overlap_prefix()
         InstructionControlUnit::mem_queue(Hemisphere::West, 0, 0)};
     const CommonOverlapCalendar alternatingCalendar(alternating);
     const auto serial = alternatingCalendar.select(512, 0, both);
-    require(serial.launch == 512, "untimed NVX1 borrowed a stream before C");
+    require(serial.launch == 512, "untimed NVX3 borrowed a stream before C");
     alternatingCalendar.validate(512, 512, both, serial.streams);
     require(rejects([&]{ alternatingCalendar.validate(511, 512, both, serial.streams); }),
-        "loader admitted a forged early launch across NVX1");
+        "loader admitted a forged early launch across NVX3");
     const auto resumed = alternatingCalendar.select(1536, 0, both);
     require(resumed.launch > 512 && resumed.launch < 1536, "did not resume after the serial stop");
     alternatingCalendar.validate(resumed.launch, 1536, both, resumed.streams);
@@ -626,17 +626,17 @@ void test_native_overlap_prefix()
     auto vxgap = alternating;
     vxgap.native_compute_images.back().words =
         encode_vxm_program_image(VxmProgram{{{500, command, true}}}, 3);
-    require(!native_page_overlap_supported(vxgap), "serial stop split a repeated NVX1 descriptor");
+    require(!native_page_overlap_supported(vxgap), "serial stop split a repeated NVX3 descriptor");
     auto preload = alternating;
     preload.weight_page_uses[0].runtime_prefetch = false;
     require(!native_page_overlap_supported(preload), "startup load was mistaken for an executed barrier");
     auto late_use = suffix;
     late_use.weight_page_uses.back().ready_cycle = 1730;
     require(!native_page_overlap_supported(late_use),
-        "consumer beyond NVX1 admission reused an earlier ingress window");
+        "consumer beyond NVX3 admission reused an earlier ingress window");
     crossed.native_compute_images.push_back(suffix.native_compute_images.back());
     require(!native_page_overlap_supported(crossed),
-        "NVX1 suffix masked an NMX2 descriptor crossing the stop");
+        "NVX3 suffix masked an NMX2 descriptor crossing the stop");
 }
 
 void test_common_paging_linker()
@@ -716,7 +716,7 @@ void test_common_paging_linker()
         "native prefix link lost the early transfer or moved the consumer fence");
 
     // Exercise the real linker, including repeated binding/page resolution
-    // and the release floor on the second use. NVX1 starts after both stops.
+    // and the release floor on the second use. NVX3 starts after both stops.
     auto paired = common_paging_program();
     auto panels = prefixImage;
     panels.program.runs.push_back({MxmStream::Compute, 1601, 1, 1, 0});

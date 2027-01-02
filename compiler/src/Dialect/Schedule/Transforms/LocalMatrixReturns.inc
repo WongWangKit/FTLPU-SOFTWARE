@@ -1,4 +1,4 @@
-// External FP32 NVX2 inputs occupy all sixteen inward East lanes in a
+// External FP32 NVX3 inputs occupy all sixteen inward East lanes in a
 // four-head reduction. Move the two MXM return buses as a unit. Every
 // result must terminate locally, before it can reach the passive bridge.
 // Stream numbers are invocation-wide even across intervening W8 pages.

@@ -10,7 +10,7 @@
 
 namespace ftlpu::software::runtime {
 
-inline constexpr unsigned kCommandAbiRevision = 23; // Native SXM, NMX2 and NVX1.
+inline constexpr unsigned kCommandAbiRevision = 23; // Native SXM, NMX2 and NVX3.
 
 inline constexpr std::string_view kLpu32StreamTargetName = hw::kTargetName;
 

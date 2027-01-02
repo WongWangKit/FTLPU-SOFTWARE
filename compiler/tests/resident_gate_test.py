@@ -140,7 +140,7 @@ def check(args, out, report):
     assert 'sxm_architecture=fifo' in (out / 'compiled_stage_file_runner.log').read_text().split()
     image = out / 'actual.runtime.ftlpu'
     report['runtime_sha256'] = sha(image)
-    assert check_native_exports(image, out / 'runtime_icu_programs', {'NVX1'}) > 0
+    assert check_native_exports(image, out / 'runtime_icu_programs', {'NVX3'}) > 0
     audit_gate_frames(out / 'runtime_icu_programs', report,
                       check_chains=args.check_native_chains or paired,
                       paired_rows=args.rows if paired else None,
@@ -162,10 +162,10 @@ if __name__ == '__main__':
     parser.add_argument('--rows', type=int, default=8)
     parser.add_argument('--columns', type=int)
     parser.add_argument('--check-native-chains', action='store_true',
-                        help='Check the single-tile NVX1 command budget and Original operands')
+                        help='Check the single-tile NVX3 command budget and Original operands')
     split = parser.add_mutually_exclusive_group()
     split.add_argument('--check-paired-rows', action='store_true',
-                       help='Check disjoint row ranges on every NVX1 frame')
+                       help='Check disjoint row ranges on every NVX3 frame')
     split.add_argument('--check-paired-activation', action='store_true',
                        help='Check disjoint SiLU rows and a mirrored product on short tiles')
     split.add_argument('--check-row-chains', action='store_true',

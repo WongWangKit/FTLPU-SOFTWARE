@@ -79,7 +79,7 @@ def write_structure(out,projection_mapping):
 
 def require_native_image(path, projection):
     data=path.read_bytes()
-    for tag in (b'NVX1',b'NMX2') if projection else (b'NVX1',):
+    for tag in (b'NVX3',b'NMX2') if projection else (b'NVX3',):
         if tag not in data:
             raise ValueError(f'{path.name} missing native {tag.decode()} image')
 

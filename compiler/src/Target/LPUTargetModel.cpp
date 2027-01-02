@@ -314,12 +314,16 @@ mlir::FailureOr<LPUTargetModel> LPUTargetModel::from_json(
             error = "SXM transpose_architecture differs from the compiled target";
             return mlir::failure();
         }
-        if (vxm->getString("program").value_or("") != "NVX1" ||
+        if (vxm->getString("program").value_or("") != "NVX3" ||
+            vxm->getInteger("groups").value_or(0) != 8 ||
+            vxm->getInteger("sfus").value_or(0) != 8 ||
+            vxm->getInteger("input_bytes_per_lane").value_or(0) != 64 ||
+            vxm->getInteger("output_bytes_per_lane").value_or(0) != 32 ||
             vxm->getInteger("lanes").value_or(0) != hw::kLanesPerTile ||
             vxm->getInteger("basic_cycles").value_or(0) != hw::config::kVxmBasicCycles ||
             vxm->getInteger("multiply_cycles").value_or(0) != hw::config::kVxmMultiplyCycles ||
             vxm->getInteger("special_cycles").value_or(0) != hw::config::kVxmSpecialCycles) {
-            error = "NVX1 lane geometry or operation timing differs from the compiled target";
+            error = "NVX3 lane geometry or operation timing differs from the compiled target";
             return mlir::failure();
         }
         if (mxm->getString("program").value_or("") != "NMX2" ||

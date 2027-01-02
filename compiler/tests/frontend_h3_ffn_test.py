@@ -177,14 +177,14 @@ def check_execution(args, out, target, config, suffix):
             subprocess.run([exporter, image, icu, "--pre-execution-dir", task / "actual.pre_execution",
                             "--compute-imem-segments"], env=env, check=True, stdout=log_file,
                            stderr=subprocess.STDOUT)
-    checked = check_native_exports(image, icu, {"NMX2", "NVX2" if args.independent_gate else "NVX1"})
+    checked = check_native_exports(image, icu, {"NMX2", "NVX3"})
     with (icu / "vxm_program.csv").open(newline="") as f:
         frames = list(csv.DictReader(f))
         if len(frames) != report["tasks"][0]["vxm_commands"]:
             raise ValueError("linked VXM frame count differs from plan")
-        # The serialized VXM store keeps its NVX1 container ID. Verify the
+        # The serialized VXM store keeps its NVX3 container ID. Verify the
         # decoded instruction set separately from the binary store header.
-        if args.independent_gate and (not frames or any(r.get("isa") != "NVX2" for r in frames)):
+        if args.independent_gate and (not frames or any(r.get("isa") != "NVX3" for r in frames)):
             raise ValueError("expected native column instructions for the direct gate")
     trace = actual / "runtime.pipeline.csv"
     with trace.open(encoding="utf-8-sig", newline="") as f:

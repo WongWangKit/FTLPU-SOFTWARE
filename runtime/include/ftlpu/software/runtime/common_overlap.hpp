@@ -48,7 +48,7 @@ public:
         if (!streams_ || streams_ != hw::kWestStreams || !lanes_ || lanes_ > streams_)
             throw std::invalid_argument("unsupported overlap SR geometry");
         // An MXM-only producer can also attach a final page fence after
-        // every native run and its drain guard. NVX1 backpressure prevents
+        // every native run and its drain guard. NVX3-local backpressure prevents
         // inferring a final tick from repeat intervals alone.
         native_begin_ = first_native_issue(program);
         bool held_fifo = false;
@@ -59,7 +59,7 @@ public:
             bool timed = true;
             visit_native_issue_windows(program, [&](std::string_view kind, auto, auto, auto end) {
                 last = std::max(last, end);
-                if (kind == "NVX1") timed = false;
+                if (kind == "NVX3-local" || kind == "NVX3-broadcast") timed = false;
             });
             if (mxm_only && program.max_cycle - 1 > last + guard_)
                 terminal_stop_ = program.max_cycle - 1;
@@ -133,52 +133,6 @@ public:
                                 continue;
                             }
 #endif
-                            if (!run.command.columns || run.start > mixed_floors_.rbegin()->first)
-                                continue;
-                            // A full-width FP32 frame uses every return lane.
-                            // On a HOLD timeline its decoded final result is a
-                            // fixed edge, so lease all lanes through that edge
-                            // plus the ordinary propagation guard. Other frames
-                            // and all MXM ports retain the whole-program lease.
-                            if (frozen_ && !held_fifo) {
-                                std::set<unsigned> fp32;
-                                for (const auto& c : run.command.columns->columns) {
-                                    if (!c.active) continue;
-                                    for (const auto* arg : {&c.lhs, &c.rhs}) {
-                                        if (arg->source != VxmColumnSource::Stream ||
-                                            arg->format != rtl::Format::Fp32) continue;
-                                        for (unsigned b = 0; b < 2 * vxm_column_pairs(arg->format); ++b)
-                                            fp32.insert(2 * arg->index + b);
-                                    }
-                                }
-                                if (fp32.size() == streams_ && *fp32.rbegin() < streams_) {
-                                    const auto& resident = run.command.resident;
-                                    const auto count = resident.count * (run.per_token ? decoded.second : 1u);
-                                    const auto last = std::uint64_t(run.start) +
-                                        vxm_column_last_result(*run.command.columns, count, resident.interval);
-                                    for (auto& issues : stream_issues_) issues.add(run.start, last);
-                                    continue;
-                                }
-                            }
-                            const auto& resident = run.command.resident;
-                            const auto lastResult = canTimeColumns ? std::uint64_t(run.start) +
-                                vxm_column_last_result(*run.command.columns,
-                                    resident.count * (run.per_token ? decoded.second : 1u),
-                                    resident.interval) : 0;
-                            const auto column = [&](std::size_t base, std::size_t width) {
-                                if (!canTimeColumns) return reserve(base, width);
-                                if (base >= streams_ || width > streams_ - base)
-                                    throw std::invalid_argument("invalid native VXM stream range");
-                                for (auto s = base; s < base + width; ++s)
-                                    columnUses[s].add(run.start, lastResult);
-                            };
-                            for (const auto& c : run.command.columns->columns) {
-                                if (!c.active) continue;
-                                for (const auto* arg : {&c.lhs, &c.rhs})
-                                    if (arg->source == VxmColumnSource::Stream)
-                                        column(2 * arg->index, 2 * vxm_column_pairs(arg->format));
-                                if (c.emit) column(2 * c.output_pair, 2 * vxm_column_pairs(c.output));
-                            }
                         }
                     }
 #endif

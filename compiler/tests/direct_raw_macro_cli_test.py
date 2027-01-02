@@ -146,7 +146,7 @@ def check_binary(args: argparse.Namespace, binary: Path, baseline: Path,
         if macro and resource in MACRO_RESOURCES:
             if macros == 0 or coarse != 0:
                 raise AssertionError(f"compute queue did not use Macro: {line}")
-    if require_all_resources and b"NVX1" not in binary.read_bytes():
+    if require_all_resources and b"NVX3" not in binary.read_bytes():
         raise AssertionError("missing native vector image")
     if require_all_resources and not MACRO_RESOURCES <= resources:
         raise AssertionError(f"fixture did not cover every queue kind: {resources}")

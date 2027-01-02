@@ -184,7 +184,7 @@ auto placeBeforeTail=[&]() {
         for(I pass=offset<0;pass<2 && !admitted.count(i);++pass)
         for(auto &[stamp,w]:candidate) {
           // The last value projection already shares its epoch with
-          // the resident core, including NVX2. Admit all three types up
+          // the resident core, including NVX3. Admit all three types up
           // to the real projection retirement. Earlier epochs must have
           // an existing column command to preserve C2C admission.
           const bool terminal=stamp==priorStop;

@@ -1,5 +1,5 @@
 // One full-word probability train and an independent score reduction
-// have the same cadence. Pack them into one NVX2 command. The score
+// have the same cadence. Pack them into one NVX3 command. The score
 // occupies the west return, while the probability FIFO keeps the east
 // copy. Neither chain changes arithmetic or the rounding boundary.
 // All edits are speculative until the enclosing placement succeeds.
@@ -39,7 +39,7 @@ auto joinColumnPairs=[&]() {
   };
   auto readProgram=[](Op op) {
     auto raw=op->getAttrOfType<mlir::DenseI32ArrayAttr>("ftlpu.column_program").asArrayRef();
-    return ftlpu::decode_vxm_program_image(std::vector<uint32_t>(raw.begin(),raw.end())).first;
+    return ftlpu::decode_vxm_candidate(std::vector<uint32_t>(raw.begin(),raw.end())).first;
   };
   auto port=[](Op m)->Port {
     return {integer(m,"hemisphere"),integer(m,"slice"),integer(m,"bank")};
@@ -251,7 +251,7 @@ auto joinColumnPairs=[&]() {
 #endif
     ec[diff].lhs.index=8;ec[diff].rhs.index=10;
     auto encode=[&](const ftlpu::VxmProgram &p) {
-      auto bits=ftlpu::encode_vxm_program_image(p);
+      auto bits=ftlpu::encode_vxm_candidate(p);
       return s.b.getDenseI32ArrayAttr(llvm::ArrayRef<int32_t>(
           reinterpret_cast<const int32_t*>(bits.data()),bits.size()));
     };

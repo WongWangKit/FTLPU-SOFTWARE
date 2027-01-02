@@ -28,7 +28,7 @@ class SequenceBuilder {
         r.create(step);
     }
     Port port(mlir::ArrayAttr a,size_t i=0) {
-        if(!a || a.size()<=i)throw std::runtime_error("missing NVX1 task allocation");
+        if(!a || a.size()<=i)throw std::runtime_error("missing NVX3 task allocation");
         return {llvm::cast<mlir::DictionaryAttr>(a[i]).getAs<mlir::DictionaryAttr>("placement")};
     }
     void finish(llvm::ArrayRef<Port> inputs, llvm::ArrayRef<Port> outputs) {
@@ -65,12 +65,12 @@ public:
            config.getAs<mlir::BoolAttr>("prefetch_next_state").getValue() ||
            !task.getQuery().getType().getElementType().isBF16() ||
            config.getAs<mlir::BoolAttr>("partition_heads").getValue())
-            throw std::runtime_error("NVX1 recurrent scan needs mirrored BF16 vectors and FP32 state");
+            throw std::runtime_error("NVX3 recurrent scan needs mirrored BF16 vectors and FP32 state");
         const int64_t h=task.getHeads(),k=task.getKeyDim(),v=task.getValueDim();
         const int64_t word=target.memory().bytes_per_word;
         const int64_t tokens=task.getQuery().getType().getDimSize(0);
         if((h>1 && v%word) || (truncate && tokens!=1))
-            throw std::runtime_error("NVX1 requires isolated head words and single-token BF16 reloads");
+            throw std::runtime_error("NVX3 requires isolated head words and single-token BF16 reloads");
         const auto columns=(v+word-1)/word;
         // A reload reads the high byte pair of an FP32 home. It is a
         // view, not an RNE conversion. The state write remains FP32.

@@ -48,7 +48,7 @@ void emitResidentProjectionBias(I ni,I block,I segment,bool paired) {
                   read?"read":"write",start,stream+byte%2,{count,1,1},{stride,0,0},{ii,1,1});
           }
         };
-        // NVX1 chain zero has two two-byte input ports and a two-byte drain.
+        // NVX3 chain zero has two two-byte input ports and a two-byte drain.
         const I src=32+side*16,dst=side*8;
         if (!convert) {
           transfer(part.home,true,4,part.address+offset,src,1);

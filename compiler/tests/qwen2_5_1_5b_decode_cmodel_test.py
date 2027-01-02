@@ -83,7 +83,7 @@ def verify_resident_decode(stream_text, schedule, command, binary, args):
     if plan["strategy"] != "native_attention" or plan["native_blocks"] < 1 or plan["physical_weight_buffers"] < 1:
         raise AssertionError("missing native attention or weight buffers")
     image = binary.read_bytes()
-    for marker in (b"NMX2", b"NVX1", b"key_cache", b"value_cache"):
+    for marker in (b"NMX2", b"NVX3", b"key_cache", b"value_cache"):
         if marker not in image:
             raise AssertionError(f"missing native decode image marker {marker!r}")
 
