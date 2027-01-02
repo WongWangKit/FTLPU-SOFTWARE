@@ -29,8 +29,9 @@ class NormAffine(torch.nn.Module):
         return (scaled.float() + shift.float()).bfloat16()
 
 
-def example(normalize, narrow=False):
-    rows, width = 320, 2688 if narrow else (1472 if normalize else 896)
+def example(normalize, narrow=False, direct=False):
+    rows = 320
+    width = 1536 if direct else (2688 if narrow else (1472 if normalize else 896))
 
     def random():
         return torch.randn(rows, width).bfloat16()
@@ -61,7 +62,7 @@ def check_packed_trains(case, graph, schedule):
         if "parallel_columns" in r:
             packs.setdefault(r["frame_owner"], []).append(r)
     if not packs:
-        if case != "norm":
+        if case not in ("norm", "direct"):
             raise ValueError(f"{case} did not pack terminal columns")
         return
     launches = {}
@@ -90,9 +91,9 @@ def check_packed_trains(case, graph, schedule):
         previous = end
 
 
-def test_case(a, normalize, narrow=False):
+def test_case(a, normalize, narrow=False, direct=False):
     torch.manual_seed(483)
-    name = "narrow" if narrow else ("norm" if normalize else "quarter")
+    name = "direct" if direct else ("narrow" if narrow else ("norm" if normalize else "quarter"))
     root = a.out / name
     root.mkdir(parents=True)
     prog, bundle = root / "device", root / "bundle"
@@ -100,7 +101,7 @@ def test_case(a, normalize, narrow=False):
     cc = a.build / "compiler" / ("ftlpu-compile" + suffix)
     opt = cc.with_name("ftlpu_opt" + suffix)
     settings = dict(target_config=a.target, icu_compression="raw-macro", sxm_architecture="fifo", mxm_execution="ws")
-    module, operands, arguments, golden = example(normalize, narrow)
+    module, operands, arguments, golden = example(normalize, narrow, direct)
     export_model(module, bundle, example_inputs=operands, backend_pipeline="ftlpu-kernel-to-plan",
                  backend_tool=opt, backend_options=settings, verify_numerics=True, atol=0, rtol=0)
     kernel = bundle / "bound.kernel.mlir"
@@ -164,12 +165,19 @@ def test_case(a, normalize, narrow=False):
         raise ValueError(f"{name} failed to pack the column programs, got {count}")
     graph = json.loads((prog / "graph_plan.json").read_bytes())
     check_packed_trains(name, graph, (prog / "decoder_layer.schedule.mlir").read_text(encoding="utf8"))
+    forwarded = [r for r in graph["physical_schedule"]["regions"] if "fifo_reduction_consumer" in r]
+    if direct or forwarded:
+        # A single-use BF16 capture must be forwarded as a whole group. The
+        # last 256 channels still occupy a full FIFO in the direct case.
+        readers = [r["fifo_reduction_consumer"] for r in forwarded]
+        if not normalize or len(forwarded) != (golden.shape[1] + 319) // 320 or len(set(readers)) != len(forwarded):
+            raise ValueError(f"incomplete reduction group {readers}")
     if narrow:
         groups = [r["parallel_columns"] for r in graph["physical_schedule"]["regions"]
                   if "parallel_columns" in r and r["frame_owner"] == r["node"]]
         if not groups or max(groups) != 3 or sum(groups) != (golden.shape[1] + 319) // 320:
             raise ValueError(f"expected at least one three-word affine frame, got {groups}")
-    result = dict(width=golden.shape[1], frames=count, native_reference=digest(root / "golden.bin"),
+    result = dict(width=golden.shape[1], frames=count, forwarded=len(forwarded), native_reference=digest(root / "golden.bin"),
                   image=digest(prog / "task0.ftlpu"), compiler=digest(cc), replay=report, checked=False)
     if a.run:
         runner = a.build / "runtime" / ("resident_stage_pair_runner" + suffix)
@@ -190,9 +198,9 @@ if __name__ == "__main__":
     for key in ("build", "target", "out"):
         parser.add_argument("--" + key, type=lambda value: Path(value).resolve(), required=True)
     parser.add_argument("--run", action="store_true")
-    parser.add_argument("--case", choices=("norm", "quarter", "narrow", "all"), default="all")
+    parser.add_argument("--case", choices=("norm", "quarter", "narrow", "direct", "all"), default="all")
     args = parser.parse_args()
     torch.set_num_threads(1)
-    for case in ("norm", "quarter", "narrow"):
+    for case in ("norm", "quarter", "narrow", "direct"):
         if args.case in ("all", case):
-            test_case(args, case != "quarter", case == "narrow")
+            test_case(args, case != "quarter", case == "narrow", case == "direct")

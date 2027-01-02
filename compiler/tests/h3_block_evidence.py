@@ -136,9 +136,84 @@ def window(folder):
     return timing, {k: a[net] for k, a in signals.items()}
 
 
-def check_rms_program(icu, cmds, by_pc, first_affine, real):
+def check_rms_routes(icu, samples, transposes, inverse_cycle):
+    """Trace an RMS input backwards from each actual NVX2 port to both SRAM planes.
+
+    Measurements here are for MAX. The FIFO sees the MEM at column floor(slice/4)
+    from column 12. Its reverse output travels another 13 hops into VXM. A
+    narrow word still occupies the FIFO for the entire physical word.
+    """
+    # Older programs reload both byte planes on the east side. Keep checking
+    # those reads so that replacing every selector cannot masquerade as a
+    # fallback on a program whose mirrored writes have been removed.
+    require(samples, "empty RMS reduction")
+    if all(port == group for _, group, _, port, _ in samples):
+        reloads = Counter()
+        for path in icu.glob("mem_E_*.icu.csv"):
+            sl = int(path.name.split("_slice")[1].split("_")[0])
+            for op in command_rows(icu, path.name.split(".")[0], "execution"):
+                if op["opcode"] != "MEM_READ_MACRO" or op["expanded_fu_issues"] == "1":
+                    continue
+                t = int(op["start_cycle"]) + sl // 4 + 1
+                if t < inverse_cycle:
+                    reloads[t, fields(op["details"])["stream"], int(op["count0"])] += 1
+        for pc, _, t, port, length in samples:
+            for byte in range(2):
+                require(reloads[t, f"W{2*port + byte}", length] == 1, f"missing RMS reload {pc}")
+        return 0
+    count = len(samples)
+    # Paired columns may start one cycle apart. Match in physical order
+    # within each independent queue, not by a global timestamp tie break.
+    sources = {side: [op for op in sorted(transposes) if op[1] == side and op[0] < inverse_cycle]
+               for side in ("E", "W")}
+    require(sum(map(len, sources.values())) == count, "missing forwarded FIFO")
+    incoming = defaultdict(list)
+    for path in sorted(icu.glob("mem_*.icu.csv")):
+        match = re.fullmatch(r"mem_([EW])_slice(\d+)_bank(\d+)\.icu\.csv", path.name)
+        require(match is not None, "unknown RMS queue")
+        side, sl, bank = match.groups()
+        for op in command_rows(icu, path.name.split(".")[0], "execution"):
+            t = int(op["start_cycle"])
+            if t >= inverse_cycle:
+                continue
+            detail = fields(op["details"])
+            if op["opcode"] != "MEM_READ_MACRO":
+                require(op["opcode"] == "MEM_WRITE_MACRO" and int(op["expanded_fu_issues"]) == 1,
+                        "forwarded RMS captured an intermediate word")
+                continue
+            if int(op["expanded_fu_issues"]) == 1:
+                continue
+            require(op["count0"] == str(N) and op["count1"] == op["count2"] == "1"
+                    and op["cycle_stride0"] == detail["induction_stride0"] == "1"
+                    and int(op["end_cycle"]) == t + N - 1, "unexpected RMS reload or partial feed")
+            incoming[t + 12 - int(sl) // 4, side, detail["stream"]].append(
+                (int(sl), int(bank), int(detail["address_base"])))
+    releases = {}
+    for pc, group, sample, port, length in samples:
+        queue = sources["E" if group == 0 else "W"]
+        require(queue, f"missing RMS source for {pc}/{group}")
+        t, side, src, dst = queue.pop(0)
+        require(32 + 2 * port == dst and (0 <= port < 8 if side == "E" else 8 <= port < 16)
+                and t + (N + 1) + 13 == sample, f"unmatched FIFO-to-square route at {pc}/{group}")
+        for stream in (("feed", src), ("return", dst)):
+            key = (side, stream)
+            require(t >= releases.get(key, 0), "overlapping FIFO stream trains")
+            releases[key] = t + N
+        if length < N:
+            require(side == "E" and not any(sources.values()) and sample + N <= inverse_cycle,
+                    "RMS narrow word must finish before correction")
+        planes = [incoming.pop((t, side, f"E{src + b}"), []) for b in range(2)]
+        require(all(len(x) == 1 for x in planes), "missing or repeated RMS byte plane")
+        lo, hi = (part[0] for part in planes)
+        require(hi == (lo[0] + 1, *lo[1:]), "mismatched RMS planar source")
+    require(not incoming, "extra RMS memory feed")
+    return count
+
+
+def check_rms_program(icu, cmds, by_pc, first_affine, real, width=H):
     """Check each channel reduction and the last FP32 inverse RMS operation."""
     partials, adds, independent = [], 0, 0
+    samples, sources = [], []
     inverse = first_affine - 1
     require(inverse > 0, "missing norm reduction")
     for pc in range(inverse):
@@ -171,7 +246,10 @@ def check_rms_program(icu, cmds, by_pc, first_affine, real):
                     and [c["emit"] for c in (x, one, a, b)] == ["0", "0", "1", "1"]
                     and x["lhs_source"] == x["rhs_source"] == "Stream"
                     and x["lhs_format"] == x["rhs_format"] == "BF16"
-                    and x["lhs_index"] == x["rhs_index"] == str(i // 4)
+                    and x["lhs_index"] == x["rhs_index"]
+                    and int(x["lhs_source_offset"]) == int(x["rhs_source_offset"]) == int(x["issue_offset"]) - 1
+                    and x["lhs_hops"] == x["rhs_hops"] == "1"
+                    and x["lhs_delay"] == x["rhs_delay"] == "0"
                     and one["lhs_source"] == "Column" and one["lhs_index"] == str(i)
                     and one["rhs_source"] == "Immediate" and int(one["rhs_bits"]) == 0x3f800000,
                     f"squared input {pc} {i}")
@@ -179,8 +257,10 @@ def check_rms_program(icu, cmds, by_pc, first_affine, real):
                 require(c["lhs_source"] == c["rhs_source"] == "Column"
                         and c["lhs_index"] == str(i + 1) and c["rhs_index"] == c["column"]
                         and int(c["output_pair"]) == pair + i // 2, "RMS feedback or mirror")
+            samples.append((pc, i // 4, int(row["accept_cycle"]) + int(x["lhs_source_offset"]),
+                            int(x["lhs_index"]), count))
             partials.append(count)
-    require(partials == [N] * (H // N) + [H % N] and adds == len(partials) - 1,
+    require(partials == [N] * (width // N) + ([width % N] if width % N else []) and adds == len(partials) - 1,
             "RMS channel coverage")
     inv = by_pc[inverse]
     require(int(cmds[inverse]["repeat"]) == int(cmds[inverse]["interval"]) == 1
@@ -189,7 +269,7 @@ def check_rms_program(icu, cmds, by_pc, first_affine, real):
                 + ["Add"] + ["Multiply"] * 3 + ["Bypass"])
             and all(c["output_format"] == "FP32" for c in inv)
             and [c["emit"] for c in inv] == ["0"] * 12 + ["1", "1"], "RMS correction chain")
-    expected = [(None, 1/H), (0, 1.e-5), (1, None), (None, 1/H), (3, 1.e-5),
+    expected = [(None, 1/width), (0, 1.e-5), (1, None), (None, 1/width), (3, 1.e-5),
                 (2, 4), (2, 1.), (5, 6), (7, -.5), (8, 1.5), (6, 1.), (10, 1.), (9, 11), (12, None)]
     for pc, (c, operands) in enumerate(zip(inv, expected)):
         for side, source in zip(("lhs", "rhs"), operands):
@@ -209,7 +289,9 @@ def check_rms_program(icu, cmds, by_pc, first_affine, real):
         prior = -N
         for op in command_rows(icu, "sxm_transpose_" + side, "execution"):
             issue = int(op["start_cycle"])
-            offset = int(fields(op["details"])["output_offset"])
+            f = fields(op["details"])
+            offset = int(f["output_offset"])
+            sources.append((issue, side, int(f["source_stream_base"]), int(f["destination_stream_base"])))
             end = issue + offset + N + 19  # MAX has 20 superlanes
             require(op["opcode"] == "SXM_FIFO_TRANSPOSE" and offset == N + 1
                     and int(op["expanded_fu_issues"]) == 1 and issue >= prior + N
@@ -219,7 +301,9 @@ def check_rms_program(icu, cmds, by_pc, first_affine, real):
             transposes += 1
         require(np.array_equal(signal, occupancy), f"{side} FIFO trace mismatch")
     require(transposes in (len(partials) + 2, len(partials) + 4), "factor broadcast")
-    return dict(fifo_commands=transposes, reduction_words=len(partials), paired_reductions=independent, ordered_adds=adds,
+    direct = check_rms_routes(icu, samples, sources, int(cmds[inverse]["accept_cycle"]))
+    return dict(fifo_commands=transposes, reduction_words=len(partials), paired_reductions=independent,
+                ordered_adds=adds, forwarded_words=direct,
                 last_word=partials[-1], inverse_columns=len(inv))
 
 

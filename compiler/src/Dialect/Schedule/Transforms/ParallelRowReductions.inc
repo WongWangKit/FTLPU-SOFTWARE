@@ -1,3 +1,5 @@
+#include "ForwardReductionCaptures.inc"
+
 // Two independent sums of squares may share the VXM frame. The FP32
 // updates on each column are unchanged and the scalar adds remain in
 // their original order. Re-place the frames against the actual SXM and
@@ -13,11 +15,9 @@ void parallelRowReductions() {
      planner.nodes.empty() || !planner.nodes.back().function ||
      !planner.nodes.back().function->hasAttr("ftlpu.column_affine"))return;
 
-  struct Frame {
-    I id,at,end;
-    Op issue=nullptr;
-    std::vector<Op> members;
-  };
+  using Frame=ReductionFrame;
+  using Group=ReductionGroup;
+  std::vector<ReductionCapture> inputs;
   std::vector<Frame> jobs;
   std::map<I,J*> regions,nodes;
   I captures=0,join=-1;
@@ -38,6 +38,7 @@ void parallelRowReductions() {
       join=*id;
     } else if(n.gatheredFifo) {
       if(!jobs.empty())return;
+      inputs.push_back({*id,nullptr,{}});
       ++captures;
     } else {
       if(!n.function || n.outputs.size()!=1 || n.outputs.front().shape!=V{1,word} ||
@@ -78,7 +79,9 @@ void parallelRowReductions() {
         if(!r.fenceReason.empty() || r.empty())return;
         r.closed=true;
         calendar.commit(r,0);
-        fifo.clear();
+        if(count>=captures)return;
+        inputs[count].timeline=op;
+        inputs[count].ops.swap(fifo);
         ++count;
       } else if(frames==I(jobs.size()) && integer(op,"start")>=oldTail-1)tail.push_back(op);
       else return;
@@ -124,7 +127,6 @@ void parallelRowReductions() {
       if(input.refs.empty() || llvm::any_of(input.refs,[&](auto r){return r.node!=id;}))return -1;
     return id;
   };
-  struct Group { I first,last,at,end;std::string reason; };
   std::vector<Group> accepted;
   I cursor=jobs.front().at;
   const I anchor=s.cursor+physicalStreamFlight();
@@ -225,6 +227,7 @@ void parallelRowReductions() {
   if(remove.empty() || cursor>=oldTail)return;
   for(const auto &[id,r]:regions)
     if(planner.nodes[id].gatheredFifo && *r->getInteger("end")+physicalStreamFlight()>cursor)return;
+  forwardReductionCaptures(inputs,jobs,accepted,remove,nodes,regions,cursor);
   const I left=oldTail-cursor;
   for(auto op:tail)for(auto f:{"start","end","cycle"})
     if(op->hasAttr(f))s.set(op,f,integer(op,f)-left);

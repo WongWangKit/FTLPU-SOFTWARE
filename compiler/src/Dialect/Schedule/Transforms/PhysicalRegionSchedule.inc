@@ -11,13 +11,16 @@ I physicalTapWait() const {
 
 PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operations,
                                       bool anchoredWeightPage=false,bool knownPlanarRoutes=false,
-                                      bool localFifo=false,bool exactRows=false) {
+                                      bool localFifo=false,bool exactRows=false,
+                                      bool directToVxm=false) {
   PhysicalRegion region;
   const auto &topology=s.target.streams();
   const auto &units=s.target.throughput();
   // Mirrored FIFO gathers only use local MEM -> SXM -> MEM routes.
   // Their outward capture IDs and inward VXM inputs are independent.
-  knownPlanarRoutes |= localFifo;
+  // Only a proven, full SXM -> VXM train consumes every inward token
+  // before the bridge. Partial words still occupy both directions.
+  knownPlanarRoutes |= localFifo || directToVxm;
   // Only closed raw-macro regions with concrete MEM reads and writes
   // can advance. Their transfer domains reserve the SR endpoints below.
   const bool residentStreams=planner.policies.get("ftlpu.vxm_output_each") && (!weightPingPong || inResidentAttention);
@@ -407,9 +410,11 @@ PhysicalRegion describePhysicalRegion(llvm::ArrayRef<mlir::Operation*> operation
         const I last=end-1;
         region.reserveUnit(port,start,last+width+refill);
         for(auto attr:sxm.getSourceStreams())
-          stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,last+width+skew);
+          stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start,last+width+skew,
+                 directToVxm?Direction::Forward:Direction::Either);
         for(auto attr:sxm.getDestinationStreams())
-          stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start+offset,last+offset+width+skew);
+          stream(llvm::cast<mlir::IntegerAttr>(attr).getInt(),start+offset,last+offset+width+skew,
+                 directToVxm?Direction::Reverse:Direction::Either);
       } else {
         const I tail=ftlpu::software::sxm_timing::wide_tile::execution_cycles;
         region.reserveUnit(port,start,end+tail+refill);
