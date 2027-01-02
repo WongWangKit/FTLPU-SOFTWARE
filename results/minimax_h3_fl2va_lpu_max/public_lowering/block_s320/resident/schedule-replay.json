@@ -1,9 +1,9 @@
 {
-  "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874",
+  "opt": "6109a4da35b5e6621870788f4a0cf81f40710df8d2f187e28ff23c9c09055f66",
   "config": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3",
   "stages": {
     "msa": {
-      "replayed_ops": 1013,
+      "replayed_ops": 911,
       "rejected": [
         "row",
         "placement",
@@ -13,8 +13,8 @@
         "graph"
       ],
       "stream": "6f81730c1991cfcbab3a459c76bcfee6f57a088ae22d21c4401fc7251af78ac0",
-      "physical_graph": "6d87f1024754dfb5f51a465b64a4e1ea03b27d53bce603b01bb0481877514876",
-      "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874"
+      "physical_graph": "36582d1f8e2eabc33d3d1aba8c8a72b7c9359f30f85924ef1797af9947c1a59c",
+      "opt": "6109a4da35b5e6621870788f4a0cf81f40710df8d2f187e28ff23c9c09055f66"
     },
     "res1": {
       "replayed_ops": 365,
@@ -28,10 +28,10 @@
       ],
       "stream": "583eebc2a242dc6c2e83d6a8911e7f9208847c1f32cd5eadb0342f85913b89fb",
       "physical_graph": "b4164f08bd69f76f2580ad7ac195f9f7b82afd4445c9cbb61325ac9c5073a772",
-      "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874"
+      "opt": "6109a4da35b5e6621870788f4a0cf81f40710df8d2f187e28ff23c9c09055f66"
     },
     "mlp": {
-      "replayed_ops": 1013,
+      "replayed_ops": 911,
       "rejected": [
         "row",
         "placement",
@@ -41,8 +41,8 @@
         "graph"
       ],
       "stream": "b595519708eb026abd536ed1551b805c20e3980e73d709cfed7f758b6b1f9744",
-      "physical_graph": "7f6199ae2790b3db243f8c5b29283d47902d0cc4fc9e3eeb4331b9a50b6ca84a",
-      "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874"
+      "physical_graph": "95606428b391cec5a2343fce71cd6ddb78c235be3b4964ea8a5ce51a8dfb91f0",
+      "opt": "6109a4da35b5e6621870788f4a0cf81f40710df8d2f187e28ff23c9c09055f66"
     },
     "res2": {
       "replayed_ops": 1159,
@@ -56,7 +56,7 @@
       ],
       "stream": "251d1b9061b6e695cbf22ed91ce759ae0445fc53b30a23e9573cdddc74f2e385",
       "physical_graph": "8efa90b819213f97f3f0db1a41944dec605341c4bd956b807331db79c1203afb",
-      "opt": "fbf6f0618df59fa2167deaf60e135c904f811fc670d8c8e8b67e45d6252ed874"
+      "opt": "6109a4da35b5e6621870788f4a0cf81f40710df8d2f187e28ff23c9c09055f66"
     }
   },
   "rejected": {

@@ -1,18 +1,18 @@
 {
   "attention": {
     "icu_sha256": "d7e7c0291fd50ee4c29768d7624516abd822afd1eed09c444453c3984c2e0b05",
-    "pipeline_sha256": "0a1ceee914d1265008512945d774699ad218e5bfca3485d70fdfa4f9906f4ed4",
+    "pipeline_sha256": "f240bb7fbd154518973022f513fee24f0e3fce05e4cd8e195f606976ea997565",
     "timing": {
-      "input": 6336,
-      "host_input": 6336,
+      "input": 5732,
+      "host_input": 5732,
       "ddr_load": 0,
-      "invocation": 210340,
-      "ready": 216676,
+      "invocation": 210621,
+      "ready": 216353,
       "store": 0,
-      "end": 216676,
-      "pure_wait": 52782,
+      "end": 216353,
+      "pure_wait": 53063,
       "page_wait_with_arithmetic": 0,
-      "holds": 52782,
+      "holds": 53063,
       "net": 157558,
       "mxm_slots": 525568,
       "vxm_slots": 280120,
@@ -37,8 +37,8 @@
     "heads_with_opening": 5472,
     "heads_with_closing": 1615,
     "pure_by_projection": [
-      36195,
-      16587
+      36699,
+      16364
     ],
     "role_changes": 1,
     "boundary_kind": "between",
@@ -181,18 +181,18 @@
   },
   "ffn": {
     "icu_sha256": "326fb9e5bc29f10bf6a33d9095ee6d4da8da444e28e7d1d538e730001dcfc5f2",
-    "pipeline_sha256": "e7b9129bb28ce7592466da387a4d27045b4871813d6a859d0e39e1b2157e8e04",
+    "pipeline_sha256": "d3283eea1d6444a9a75a17bc9802b619d4e5d01b4fec51b076dae1252362c44e",
     "timing": {
-      "input": 7406,
-      "host_input": 7406,
+      "input": 7191,
+      "host_input": 7191,
       "ddr_load": 0,
-      "invocation": 250427,
-      "ready": 257833,
+      "invocation": 250603,
+      "ready": 257794,
       "store": 0,
-      "end": 257833,
-      "pure_wait": 63096,
+      "end": 257794,
+      "pure_wait": 63272,
       "page_wait_with_arithmetic": 0,
-      "holds": 63096,
+      "holds": 63272,
       "net": 187331,
       "mxm_slots": 734400,
       "vxm_slots": 117120,
@@ -215,8 +215,8 @@
     "heads_with_opening": 0,
     "heads_with_closing": 0,
     "pure_by_projection": [
-      37774,
-      25322
+      38335,
+      24937
     ],
     "role_changes": 17,
     "boundary_kind": "interleaved",
@@ -357,13 +357,13 @@
       }
     }
   },
-  "net": 363763,
+  "net": 362752,
   "mxm_slots": 1259968,
   "lost_slots": {
-    "msa": 29480,
+    "msa": 27472,
     "attention": 104664,
     "res1": 7628,
-    "mlp": 29544,
+    "mlp": 27508,
     "ffn": 14924,
     "res2": 8844
   },

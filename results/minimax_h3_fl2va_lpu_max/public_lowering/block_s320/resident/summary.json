@@ -4,34 +4,34 @@
   "execution": {
     "runner": "0e0a5513b76bc1b6ffc26efdec81af55012b901d740c34adfc9c1bdc8a87abce",
     "exporter": "0f47a930db9f81b41df767a2399a9a08c586341a6d2bc5d2d60c738a7dfe605b",
-    "manifest": "9bb28acfb3e92df741ed73fdb23d4b07f312d991a0c8be3d4d0086c73fbd3330",
-    "launch": "/tmp/paired-block-149-kyeiyusk/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
+    "manifest": "4b5b1fbf153fce182dceb93cdef437e05ff7d19aa2670cb6b6f408022950fedf",
+    "launch": "/tmp/paired-block-151-C7AxfpPT/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
   },
   "target": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3",
   "packages": {
     "msa": {
       "begin": 0,
-      "output_ready": 16222,
+      "output_ready": 15720,
       "timing": {
         "input": 8852,
         "host_input": 8852,
         "ddr_load": 0,
-        "invocation": 7370,
-        "ready": 16222,
+        "invocation": 6868,
+        "ready": 15720,
         "store": 0,
-        "end": 16222,
+        "end": 15720,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 7370,
+        "net": 6868,
         "mxm_slots": 0,
         "vxm_slots": 43293,
         "mxm_ticks": 0,
         "vxm_ticks": 4846,
-        "vxm_busy": 5676,
+        "vxm_busy": 5499,
         "simultaneous": 0,
-        "net_idle": 2524,
-        "sxm_ticks": 4404
+        "net_idle": 2022,
+        "sxm_ticks": 4438
       },
       "icu": {
         "column_packing": {
@@ -47,6 +47,7 @@
           "reduction_words": 17,
           "paired_reductions": 8,
           "ordered_adds": 16,
+          "forwarded_words": 17,
           "last_word": 256,
           "inverse_columns": 14
         },
@@ -64,16 +65,16 @@
         "nvx2_arithmetic": 43293,
         "swiglu_blocks": 0,
         "queues": 206,
-        "active_queues": 174,
+        "active_queues": 150,
         "peak_raw_macro_words": {
           "c2c": 17,
           "mem": 9,
-          "sxm": 4
+          "sxm": 7
         },
         "native_images": {
           "NVX2.0": {
             "words": 531,
-            "sha256": "80f7cdb1c550ce1931b1fd88a3ec708afce3860998f24ceee39af22c57ed1030"
+            "sha256": "e86ac69f8b5640957c5a4bd56890224e8ea765d6c9628b94c96e7e36215361d3"
           }
         }
       },
@@ -139,44 +140,44 @@
       "pages": 0,
       "weight_traffic": {},
       "host_uploads": 70,
-      "nominal_task": "b73e7b7d68bef60bb021ac1d1e66df83d859425684e356e4d2642db57d8429b4",
-      "runtime_image": "b73e7b7d68bef60bb021ac1d1e66df83d859425684e356e4d2642db57d8429b4",
+      "nominal_task": "2fcaf1869138bdb700ccd6ef4290f60b0d1480605b26e9a6e3b34babf72b8811",
+      "runtime_image": "2fcaf1869138bdb700ccd6ef4290f60b0d1480605b26e9a6e3b34babf72b8811",
       "diagnostic_comparison": {
-        "image": "b73e7b7d68bef60bb021ac1d1e66df83d859425684e356e4d2642db57d8429b4",
+        "image": "2fcaf1869138bdb700ccd6ef4290f60b0d1480605b26e9a6e3b34babf72b8811",
         "ddr_relocation_bytes": 0,
         "addresses": 0
       },
-      "trace": "57be4fbd9228f77b5fb72e9831c4172ae15901daa42514a0a7c5fe2cd3ead353",
+      "trace": "ea1f78c6e66fdfb938742f30d48bef20e2a3232fd324c94694c7e42085d48933",
       "linked_batch": false,
       "host_batch": true,
       "aliases": 0,
       "total": {
-        "cycles": 16222,
+        "cycles": 15720,
         "mxm": 0.0,
-        "vxm": 0.1667989458759709,
+        "vxm": 0.17212547709923665,
         "mac": 0.0
       },
       "net": {
-        "cycles": 7370,
+        "cycles": 6868,
         "mxm": 0.0,
-        "vxm": 0.3671387381275441,
+        "vxm": 0.39397386429819453,
         "mac": 0.0
       }
     },
     "attention": {
-      "begin": 16222,
-      "output_ready": 232898,
+      "begin": 15720,
+      "output_ready": 232073,
       "timing": {
-        "input": 6336,
-        "host_input": 6336,
+        "input": 5732,
+        "host_input": 5732,
         "ddr_load": 0,
-        "invocation": 210340,
-        "ready": 216676,
+        "invocation": 210621,
+        "ready": 216353,
         "store": 0,
-        "end": 216676,
-        "pure_wait": 52782,
+        "end": 216353,
+        "pure_wait": 53063,
         "page_wait_with_arithmetic": 0,
-        "holds": 52782,
+        "holds": 53063,
         "net": 157558,
         "mxm_slots": 525568,
         "vxm_slots": 280120,
@@ -297,7 +298,7 @@
         "weight_dma": 1024,
         "weight_rx": 1024,
         "weight_write_sync": 1024,
-        "observed_hold": 52782
+        "observed_hold": 53063
       },
       "host_uploads": 71,
       "nominal_task": "e9638e35d4e0242b78925c0e5161616fffabad93c642d7818a2097673f3a4604",
@@ -307,15 +308,15 @@
         "ddr_relocation_bytes": 6963200,
         "addresses": 1024
       },
-      "trace": "0a1ceee914d1265008512945d774699ad218e5bfca3485d70fdfa4f9906f4ed4",
+      "trace": "f240bb7fbd154518973022f513fee24f0e3fce05e4cd8e195f606976ea997565",
       "linked_batch": false,
       "host_batch": true,
       "aliases": 3,
       "total": {
-        "cycles": 216676,
-        "mxm": 0.6063984936033525,
-        "vxm": 0.08080036552271594,
-        "mac": 0.5723125773043622
+        "cycles": 216353,
+        "mxm": 0.607303804430722,
+        "vxm": 0.08092099485562945,
+        "mac": 0.5731670002264817
       },
       "net": {
         "cycles": 157558,
@@ -325,16 +326,16 @@
       }
     },
     "res1": {
-      "begin": 232898,
-      "output_ready": 235143,
+      "begin": 232073,
+      "output_ready": 234450,
       "timing": {
-        "input": 338,
-        "host_input": 338,
+        "input": 470,
+        "host_input": 470,
         "ddr_load": 0,
         "invocation": 1907,
-        "ready": 2245,
+        "ready": 2377,
         "store": 0,
-        "end": 2245,
+        "end": 2377,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
@@ -454,14 +455,14 @@
         "ddr_relocation_bytes": 0,
         "addresses": 0
       },
-      "trace": "d5ab05178260b9db9a0a4c091e62726012988c57ddc78d884c8e1cea2e6cc2e5",
+      "trace": "8b6523580974871d3e40022283a7c5a3bf8ee70b07b51aa1489631a61bc38332",
       "linked_batch": false,
       "host_batch": true,
       "aliases": 34,
       "total": {
-        "cycles": 2245,
+        "cycles": 2377,
         "mxm": 0.0,
-        "vxm": 0.3028953229398664,
+        "vxm": 0.2860748843079512,
         "mac": 0.0
       },
       "net": {
@@ -472,28 +473,28 @@
       }
     },
     "mlp": {
-      "begin": 235143,
-      "output_ready": 243347,
+      "begin": 234450,
+      "output_ready": 242150,
       "timing": {
-        "input": 818,
-        "host_input": 818,
+        "input": 823,
+        "host_input": 823,
         "ddr_load": 0,
-        "invocation": 7386,
-        "ready": 8204,
+        "invocation": 6877,
+        "ready": 7700,
         "store": 0,
-        "end": 8204,
+        "end": 7700,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 7386,
+        "net": 6877,
         "mxm_slots": 0,
         "vxm_slots": 43293,
         "mxm_ticks": 0,
         "vxm_ticks": 4852,
-        "vxm_busy": 5682,
+        "vxm_busy": 5506,
         "simultaneous": 0,
-        "net_idle": 2534,
-        "sxm_ticks": 4428
+        "net_idle": 2025,
+        "sxm_ticks": 4444
       },
       "icu": {
         "column_packing": {
@@ -509,6 +510,7 @@
           "reduction_words": 17,
           "paired_reductions": 8,
           "ordered_adds": 16,
+          "forwarded_words": 17,
           "last_word": 256,
           "inverse_columns": 14
         },
@@ -526,16 +528,16 @@
         "nvx2_arithmetic": 43293,
         "swiglu_blocks": 0,
         "queues": 206,
-        "active_queues": 182,
+        "active_queues": 162,
         "peak_raw_macro_words": {
           "c2c": 17,
           "mem": 7,
-          "sxm": 4
+          "sxm": 7
         },
         "native_images": {
           "NVX2.0": {
             "words": 531,
-            "sha256": "83f3f58456e1ca417c161d160bf48c19948454092790286d501f64e42237b5e1"
+            "sha256": "52f88df3e6aad88b3eaa57a9efa32975abaf529e1639ab77fc5440d5260d6c8d"
           }
         }
       },
@@ -601,44 +603,44 @@
       "pages": 0,
       "weight_traffic": {},
       "host_uploads": 53,
-      "nominal_task": "2d18ed6251a6af026715ec2826101412c67598d8425152d9f1cb69874cadc725",
-      "runtime_image": "2d18ed6251a6af026715ec2826101412c67598d8425152d9f1cb69874cadc725",
+      "nominal_task": "321d2037afd2aa982c4770ba0797d3ecf7f3e4f6128c2d72c2859001b76b8520",
+      "runtime_image": "321d2037afd2aa982c4770ba0797d3ecf7f3e4f6128c2d72c2859001b76b8520",
       "diagnostic_comparison": {
-        "image": "2d18ed6251a6af026715ec2826101412c67598d8425152d9f1cb69874cadc725",
+        "image": "321d2037afd2aa982c4770ba0797d3ecf7f3e4f6128c2d72c2859001b76b8520",
         "ddr_relocation_bytes": 0,
         "addresses": 0
       },
-      "trace": "f3b0e488ba72e3ed448194713e37504268f066730084bb3d1e2a5327a5fea40a",
+      "trace": "d38d1fc371e063eb4a4d647779b5992f6266cd28cf58e4035e13db9d0b91b311",
       "linked_batch": false,
       "host_batch": true,
       "aliases": 17,
       "total": {
-        "cycles": 8204,
+        "cycles": 7700,
         "mxm": 0.0,
-        "vxm": 0.3298162481716236,
+        "vxm": 0.3514042207792208,
         "mac": 0.0
       },
       "net": {
-        "cycles": 7386,
+        "cycles": 6877,
         "mxm": 0.0,
-        "vxm": 0.366343419983753,
+        "vxm": 0.393458266686055,
         "mac": 0.0
       }
     },
     "ffn": {
-      "begin": 243347,
-      "output_ready": 501180,
+      "begin": 242150,
+      "output_ready": 499944,
       "timing": {
-        "input": 7406,
-        "host_input": 7406,
+        "input": 7191,
+        "host_input": 7191,
         "ddr_load": 0,
-        "invocation": 250427,
-        "ready": 257833,
+        "invocation": 250603,
+        "ready": 257794,
         "store": 0,
-        "end": 257833,
-        "pure_wait": 63096,
+        "end": 257794,
+        "pure_wait": 63272,
         "page_wait_with_arithmetic": 0,
-        "holds": 63096,
+        "holds": 63272,
         "net": 187331,
         "mxm_slots": 734400,
         "vxm_slots": 117120,
@@ -758,7 +760,7 @@
         "weight_dma": 1680,
         "weight_rx": 1680,
         "weight_write_sync": 1680,
-        "observed_hold": 63096
+        "observed_hold": 63272
       },
       "host_uploads": 107,
       "nominal_task": "a76898d1b1bd83c2890d0f7c7e621614b074d5b256265b6f4e9e7f5293930eb5",
@@ -768,15 +770,15 @@
         "ddr_relocation_bytes": 27852800,
         "addresses": 1680
       },
-      "trace": "e7b9129bb28ce7592466da387a4d27045b4871813d6a859d0e39e1b2157e8e04",
+      "trace": "d3283eea1d6444a9a75a17bc9802b619d4e5d01b4fec51b076dae1252362c44e",
       "linked_batch": false,
       "host_batch": true,
       "aliases": 3,
       "total": {
-        "cycles": 257833,
-        "mxm": 0.7120888326940307,
-        "vxm": 0.02839046980021952,
-        "mac": 0.7005837111618761
+        "cycles": 257794,
+        "mxm": 0.7121965600440662,
+        "vxm": 0.028394764812214403,
+        "mac": 0.7006896979759032
       },
       "net": {
         "cycles": 187331,
@@ -786,16 +788,16 @@
       }
     },
     "res2": {
-      "begin": 501180,
-      "output_ready": 503856,
+      "begin": 499944,
+      "output_ready": 502504,
       "timing": {
-        "input": 465,
-        "host_input": 465,
+        "input": 349,
+        "host_input": 349,
         "ddr_load": 0,
         "invocation": 2211,
-        "ready": 2676,
-        "store": 34704,
-        "end": 37380,
+        "ready": 2560,
+        "store": 34734,
+        "end": 37294,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
@@ -912,14 +914,14 @@
         "ddr_relocation_bytes": 0,
         "addresses": 0
       },
-      "trace": "c2fd9690566fcef98b7d91865aa40c3a2b60ce91d25dbb4ff7b6fb213c70c761",
+      "trace": "7d9dbe81a965ca0857f01d36ea330c41e7eeb85941f3e511e506b08d155589ba",
       "linked_batch": false,
       "host_batch": true,
       "aliases": 136,
       "total": {
-        "cycles": 2676,
+        "cycles": 2560,
         "mxm": 0.0,
-        "vxm": 0.25411061285500747,
+        "vxm": 0.265625,
         "mac": 0.0
       },
       "net": {
@@ -936,25 +938,25 @@
   "logical_mac": 124780544000,
   "frames": 669,
   "total": {
-    "cycles": 503856,
-    "mxm": 0.6251627449112445,
-    "vxm": 0.06271459504302816,
-    "mac": 0.6046171922136483
+    "cycles": 502504,
+    "mxm": 0.6268447614347349,
+    "vxm": 0.06288333028194801,
+    "mac": 0.606243930396574
   },
   "net": {
-    "cycles": 363763,
-    "mxm": 0.865926441116881,
-    "vxm": 0.08686734219807953,
-    "mac": 0.8374683516465391
+    "cycles": 362752,
+    "mxm": 0.8683398023994354,
+    "vxm": 0.08710944391760762,
+    "mac": 0.839802399435427
   },
   "first_input": 8852,
-  "all_host_input": 24215,
+  "all_host_input": 23417,
   "all_ddr_load": 0,
   "handoff_store": 0,
-  "pure_wait": 115878,
-  "net_idle": 15868,
+  "pure_wait": 116335,
+  "net_idle": 14857,
   "simultaneous": 75625,
-  "diagnostic_readback": 34704,
+  "diagnostic_readback": 34734,
   "source_thresholds": {
     "atol": 2e-05,
     "rtol": 0.008,
@@ -973,9 +975,9 @@
   "diagnostic_execution": {
     "runner": "0e0a5513b76bc1b6ffc26efdec81af55012b901d740c34adfc9c1bdc8a87abce",
     "exporter": "0f47a930db9f81b41df767a2399a9a08c586341a6d2bc5d2d60c738a7dfe605b",
-    "manifest": "9bb28acfb3e92df741ed73fdb23d4b07f312d991a0c8be3d4d0086c73fbd3330",
-    "launch": "/tmp/paired-block-149-kyeiyusk/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt diag1/msa attention/model.ftlpum attention/launch.txt diag1/attention res1/model.ftlpum res1/launch.txt diag1/res1 mlp/model.ftlpum mlp/launch.txt diag1/mlp ffn/model.ftlpum ffn/launch.txt diag1/ffn res2/model.ftlpum res2/launch.txt diag1/res2"
+    "manifest": "4b5b1fbf153fce182dceb93cdef437e05ff7d19aa2670cb6b6f408022950fedf",
+    "launch": "/tmp/paired-block-151-C7AxfpPT/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt diag1/msa attention/model.ftlpum attention/launch.txt diag1/attention res1/model.ftlpum res1/launch.txt diag1/res1 mlp/model.ftlpum mlp/launch.txt diag1/mlp ffn/model.ftlpum ffn/launch.txt diag1/ffn res2/model.ftlpum res2/launch.txt diag1/res2"
   },
-  "icu_index_sha256": "d5ba58b5f67470a9bd5e8a0eeb3be1b119b4228563705290ec34776875a647bc",
-  "pipeline_sha256": "16db85fd22c5b36f1550c829b4bc2aba4e1febfdf176e57fb6a86ecc26bd8def"
+  "icu_index_sha256": "165fba92b53b1d87754d2f34364674d412fcf4393034d6fd617f0b2a3ced609f",
+  "pipeline_sha256": "31e21d32b74f340f182302d3271c0ef78a9b55d3ed0f2081c72a13cf136ae05b"
 }

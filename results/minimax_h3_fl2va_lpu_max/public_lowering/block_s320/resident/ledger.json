@@ -1,5 +1,5 @@
 {
-  "selected": "149",
+  "selected": "151",
   "variants": {
     "0": {
       "transport": "ddr",
@@ -1679,6 +1679,159 @@
         "seconds": 8590
       }
     },
+    "23": {
+      "transport": "sram",
+      "total": {
+        "cycles": 508565,
+        "mxm": 0.6193741213020951,
+        "vxm": 0.062133896355431456,
+        "mac": 0.599018807822009
+      },
+      "net": {
+        "cycles": 369352,
+        "mxm": 0.8528233230089454,
+        "vxm": 0.08555287368147459,
+        "mac": 0.8247958586930625
+      },
+      "first_input": 8284,
+      "all_host_input": 23619,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": 115594,
+      "diagnostic_readback": 34523,
+      "mxm_slots": 1259968,
+      "vxm_slots": 505586,
+      "logical_mac": 124780544000,
+      "frames": 676,
+      "simultaneous": 75546,
+      "net_idle": 19122,
+      "native_bit_differences": 0,
+      "pipeline_sha256": "2b7fd8c317e46131345f07b2d2f609ec8a022ab57bdb000bba7ea4bae3f027c1",
+      "icu_index_sha256": "d55188d914de85b1c365910205573da744f51a8be918f3486c92367616ca7557",
+      "target": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3",
+      "synthetic_hidden": "b4a3541681d8d03eb378b02ab341e2050b85c03c55c75785fe53b42765e9d063",
+      "checkpoint": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+      "name": "按模态分段广播",
+      "server": "gpu01",
+      "timing_run": {
+        "start": "2026-12-29T21:29:36+00:00",
+        "finish": "2026-12-29T23:42:44+00:00",
+        "seconds": 7988
+      },
+      "execution": {
+        "runner": "2fd9e69fe0e3cc80013ef4d4e36b56ada9314c94f781630fad8038258911e9fe",
+        "exporter": "93bf138dfee8ba8b643f01ed253eaf1053dab3fe652c0453a27d12054d795dce",
+        "manifest": "d64b6ab49325789b56e147042d095a0a26376d18c4886c036ee26a0b739d072b",
+        "launch": "/home/hjhuang/timesintelli/h3-block-1229-banks/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
+      },
+      "archive": "obs23-gpu01.tgz",
+      "sha256": "f1d313e613dbc348d2e64d6f3a06c934f5143a0b97084d45657df8b88ea2ebd8",
+      "stages": {
+        "msa": {
+          "output": "45847a38ae3d5de8bd982bead33ab5ed7bac4e5fb944551c0b0c86b2e3d2bd87",
+          "package": "9f5de022b994d69868442c5c911ab3932205a4816afffbc1b2b42090a2a7b6f2",
+          "host_input": 8284,
+          "wait": 0,
+          "net": 8555,
+          "mxm_slots": 0,
+          "vxm_slots": 43293,
+          "frames": 24,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 2731
+        },
+        "attention": {
+          "output": "4ebf3347643428a8e8443b920c7da64fde00071e76f51a04c4c10c690edd29e1",
+          "package": "32257bd71f7354ecbcfb2347a8cdf931dbe21b176bf86b6c835796c56d67bc87",
+          "host_input": 5979,
+          "wait": 52549,
+          "net": 160211,
+          "mxm_slots": 525568,
+          "vxm_slots": 280120,
+          "frames": 534,
+          "batch": true,
+          "simultaneous": 57682,
+          "net_idle": 10227
+        },
+        "res1": {
+          "output": "ab5a99a1c5d956daf5d74dc1184a913ec76d0ab87cd825d101e15de9b10e97af",
+          "package": "3eb699cebd4ff3aef92551c43760e8f3c0b88451d6a48e21642690b11b2471c3",
+          "host_input": 345,
+          "wait": 0,
+          "net": 1955,
+          "mxm_slots": 0,
+          "vxm_slots": 10880,
+          "frames": 5,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 335
+        },
+        "mlp": {
+          "output": "b7fb6bc6b32c7ecf2dcbed987928f36e88f0968f4a7915adba0248d7d4e9376e",
+          "package": "bdf954bd9f80e230eeb35074b8bd78cfd2185d87243ac6f00edbe8fc3efd095e",
+          "host_input": 465,
+          "wait": 0,
+          "net": 8760,
+          "mxm_slots": 0,
+          "vxm_slots": 43293,
+          "frames": 24,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 2936
+        },
+        "ffn": {
+          "output": "420a8fada2aba51e560cdf363071f6b31603417259d10d524a1bb9a962f5da98",
+          "package": "08dee1bebb576a03a3501214e3118891487f3195c39d0c2baaf3f608f41a3762",
+          "host_input": 8198,
+          "wait": 63045,
+          "net": 187331,
+          "mxm_slots": 734400,
+          "vxm_slots": 117120,
+          "frames": 71,
+          "batch": true,
+          "simultaneous": 17864,
+          "net_idle": 1913
+        },
+        "res2": {
+          "output": "eb2e58f43793459611858a21d0855b96bb108271faf618c86e03547de8953747",
+          "package": "1d8a048f8dce7a0efb1825c9d7c22aa52f3c4336441009fa65c1a0e5a227d04d",
+          "host_input": 348,
+          "wait": 0,
+          "net": 2540,
+          "mxm_slots": 0,
+          "vxm_slots": 10880,
+          "frames": 18,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 980
+        }
+      },
+      "bf16": {
+        "res1": {
+          "elements": 1720320,
+          "bit_errors": 1061198,
+          "max_abs": 4.0,
+          "relative_l2": 0.008648515118354334,
+          "cosine": 0.9999629404997067,
+          "outside": 654654,
+          "pass": false
+        },
+        "res2": {
+          "elements": 1720320,
+          "bit_errors": 1316801,
+          "max_abs": 128.0,
+          "relative_l2": 0.006639524423562481,
+          "cosine": 0.9999779922433082,
+          "outside": 923622,
+          "pass": false
+        }
+      },
+      "diagnostic_run": {
+        "start": "2026-12-29T21:29:36+00:00",
+        "finish": "2026-12-29T23:51:34+00:00",
+        "seconds": 8518
+      }
+    },
     "24": {
       "transport": "sram",
       "total": {
@@ -1983,159 +2136,6 @@
         "start": "2026-12-29T21:27:03+00:00",
         "finish": "2026-12-29T23:50:12+00:00",
         "seconds": 8589
-      }
-    },
-    "23": {
-      "transport": "sram",
-      "total": {
-        "cycles": 508565,
-        "mxm": 0.6193741213020951,
-        "vxm": 0.062133896355431456,
-        "mac": 0.599018807822009
-      },
-      "net": {
-        "cycles": 369352,
-        "mxm": 0.8528233230089454,
-        "vxm": 0.08555287368147459,
-        "mac": 0.8247958586930625
-      },
-      "first_input": 8284,
-      "all_host_input": 23619,
-      "all_ddr_load": 0,
-      "handoff_store": 0,
-      "pure_wait": 115594,
-      "diagnostic_readback": 34523,
-      "mxm_slots": 1259968,
-      "vxm_slots": 505586,
-      "logical_mac": 124780544000,
-      "frames": 676,
-      "simultaneous": 75546,
-      "net_idle": 19122,
-      "native_bit_differences": 0,
-      "pipeline_sha256": "2b7fd8c317e46131345f07b2d2f609ec8a022ab57bdb000bba7ea4bae3f027c1",
-      "icu_index_sha256": "d55188d914de85b1c365910205573da744f51a8be918f3486c92367616ca7557",
-      "target": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3",
-      "synthetic_hidden": "b4a3541681d8d03eb378b02ab341e2050b85c03c55c75785fe53b42765e9d063",
-      "checkpoint": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
-      "name": "按模态分段广播",
-      "server": "gpu01",
-      "timing_run": {
-        "start": "2026-12-29T21:29:36+00:00",
-        "finish": "2026-12-29T23:42:44+00:00",
-        "seconds": 7988
-      },
-      "execution": {
-        "runner": "2fd9e69fe0e3cc80013ef4d4e36b56ada9314c94f781630fad8038258911e9fe",
-        "exporter": "93bf138dfee8ba8b643f01ed253eaf1053dab3fe652c0453a27d12054d795dce",
-        "manifest": "d64b6ab49325789b56e147042d095a0a26376d18c4886c036ee26a0b739d072b",
-        "launch": "/home/hjhuang/timesintelli/h3-block-1229-banks/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
-      },
-      "archive": "obs23-gpu01.tgz",
-      "sha256": "f1d313e613dbc348d2e64d6f3a06c934f5143a0b97084d45657df8b88ea2ebd8",
-      "stages": {
-        "msa": {
-          "output": "45847a38ae3d5de8bd982bead33ab5ed7bac4e5fb944551c0b0c86b2e3d2bd87",
-          "package": "9f5de022b994d69868442c5c911ab3932205a4816afffbc1b2b42090a2a7b6f2",
-          "host_input": 8284,
-          "wait": 0,
-          "net": 8555,
-          "mxm_slots": 0,
-          "vxm_slots": 43293,
-          "frames": 24,
-          "batch": true,
-          "simultaneous": 0,
-          "net_idle": 2731
-        },
-        "attention": {
-          "output": "4ebf3347643428a8e8443b920c7da64fde00071e76f51a04c4c10c690edd29e1",
-          "package": "32257bd71f7354ecbcfb2347a8cdf931dbe21b176bf86b6c835796c56d67bc87",
-          "host_input": 5979,
-          "wait": 52549,
-          "net": 160211,
-          "mxm_slots": 525568,
-          "vxm_slots": 280120,
-          "frames": 534,
-          "batch": true,
-          "simultaneous": 57682,
-          "net_idle": 10227
-        },
-        "res1": {
-          "output": "ab5a99a1c5d956daf5d74dc1184a913ec76d0ab87cd825d101e15de9b10e97af",
-          "package": "3eb699cebd4ff3aef92551c43760e8f3c0b88451d6a48e21642690b11b2471c3",
-          "host_input": 345,
-          "wait": 0,
-          "net": 1955,
-          "mxm_slots": 0,
-          "vxm_slots": 10880,
-          "frames": 5,
-          "batch": true,
-          "simultaneous": 0,
-          "net_idle": 335
-        },
-        "mlp": {
-          "output": "b7fb6bc6b32c7ecf2dcbed987928f36e88f0968f4a7915adba0248d7d4e9376e",
-          "package": "bdf954bd9f80e230eeb35074b8bd78cfd2185d87243ac6f00edbe8fc3efd095e",
-          "host_input": 465,
-          "wait": 0,
-          "net": 8760,
-          "mxm_slots": 0,
-          "vxm_slots": 43293,
-          "frames": 24,
-          "batch": true,
-          "simultaneous": 0,
-          "net_idle": 2936
-        },
-        "ffn": {
-          "output": "420a8fada2aba51e560cdf363071f6b31603417259d10d524a1bb9a962f5da98",
-          "package": "08dee1bebb576a03a3501214e3118891487f3195c39d0c2baaf3f608f41a3762",
-          "host_input": 8198,
-          "wait": 63045,
-          "net": 187331,
-          "mxm_slots": 734400,
-          "vxm_slots": 117120,
-          "frames": 71,
-          "batch": true,
-          "simultaneous": 17864,
-          "net_idle": 1913
-        },
-        "res2": {
-          "output": "eb2e58f43793459611858a21d0855b96bb108271faf618c86e03547de8953747",
-          "package": "1d8a048f8dce7a0efb1825c9d7c22aa52f3c4336441009fa65c1a0e5a227d04d",
-          "host_input": 348,
-          "wait": 0,
-          "net": 2540,
-          "mxm_slots": 0,
-          "vxm_slots": 10880,
-          "frames": 18,
-          "batch": true,
-          "simultaneous": 0,
-          "net_idle": 980
-        }
-      },
-      "bf16": {
-        "res1": {
-          "elements": 1720320,
-          "bit_errors": 1061198,
-          "max_abs": 4.0,
-          "relative_l2": 0.008648515118354334,
-          "cosine": 0.9999629404997067,
-          "outside": 654654,
-          "pass": false
-        },
-        "res2": {
-          "elements": 1720320,
-          "bit_errors": 1316801,
-          "max_abs": 128.0,
-          "relative_l2": 0.006639524423562481,
-          "cosine": 0.9999779922433082,
-          "outside": 923622,
-          "pass": false
-        }
-      },
-      "diagnostic_run": {
-        "start": "2026-12-29T21:29:36+00:00",
-        "finish": "2026-12-29T23:51:34+00:00",
-        "seconds": 8518
       }
     },
     "26": {
@@ -3820,6 +3820,159 @@
         "finish": "2026-12-30T10:44:09+00:00",
         "seconds": 91
       }
+    },
+    "151": {
+      "transport": "sram",
+      "total": {
+        "cycles": 502504,
+        "mxm": 0.6268447614347349,
+        "vxm": 0.06288333028194801,
+        "mac": 0.606243930396574
+      },
+      "net": {
+        "cycles": 362752,
+        "mxm": 0.8683398023994354,
+        "vxm": 0.08710944391760762,
+        "mac": 0.839802399435427
+      },
+      "first_input": 8852,
+      "all_host_input": 23417,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": 116335,
+      "diagnostic_readback": 34734,
+      "mxm_slots": 1259968,
+      "vxm_slots": 505586,
+      "logical_mac": 124780544000,
+      "frames": 669,
+      "simultaneous": 75625,
+      "net_idle": 14857,
+      "native_bit_differences": 0,
+      "pipeline_sha256": "31e21d32b74f340f182302d3271c0ef78a9b55d3ed0f2081c72a13cf136ae05b",
+      "icu_index_sha256": "165fba92b53b1d87754d2f34364674d412fcf4393034d6fd617f0b2a3ced609f",
+      "target": "6831c87ee9bcfc01f9bd148cc99a6553baef719c997f9da9c50f41b4e246add3",
+      "synthetic_hidden": "b4a3541681d8d03eb378b02ab341e2050b85c03c55c75785fe53b42765e9d063",
+      "checkpoint": "12253298adb81e36757eabebb81d2ba1c0cc70cc",
+      "name": "SXM 直接供给 NVX2 归约",
+      "server": "gpu01",
+      "timing_run": {
+        "start": "2026-12-31T05:48:59+00:00",
+        "finish": "2026-12-31T05:50:30+00:00",
+        "seconds": 91
+      },
+      "execution": {
+        "runner": "0e0a5513b76bc1b6ffc26efdec81af55012b901d740c34adfc9c1bdc8a87abce",
+        "exporter": "0f47a930db9f81b41df767a2399a9a08c586341a6d2bc5d2d60c738a7dfe605b",
+        "manifest": "4b5b1fbf153fce182dceb93cdef437e05ff7d19aa2670cb6b6f408022950fedf",
+        "launch": "/tmp/paired-block-151-C7AxfpPT/b/runtime/resident_stage_pair_runner --package msa/model.ftlpum msa/launch.txt run1/msa attention/model.ftlpum attention/launch.txt run1/attention res1/model.ftlpum res1/launch.txt run1/res1 mlp/model.ftlpum mlp/launch.txt run1/mlp ffn/model.ftlpum ffn/launch.txt run1/ffn res2/model.ftlpum res2/launch.txt run1/res2"
+      },
+      "archive": "obs151-gpu01.tgz",
+      "sha256": "ece12b17272f95acc10c0b52e9b45748913baa8ff4bb711c27a3b7bf89a696a6",
+      "stages": {
+        "msa": {
+          "output": "45847a38ae3d5de8bd982bead33ab5ed7bac4e5fb944551c0b0c86b2e3d2bd87",
+          "package": "301497658bbd78aaf0dc2a124bdd1584b66e307643ff3a1f8710dce3bc7d966b",
+          "host_input": 8852,
+          "wait": 0,
+          "net": 6868,
+          "mxm_slots": 0,
+          "vxm_slots": 43293,
+          "frames": 21,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 2022
+        },
+        "attention": {
+          "output": "4ebf3347643428a8e8443b920c7da64fde00071e76f51a04c4c10c690edd29e1",
+          "package": "6205a440e4b860f2942c138ac83aa4cba3efa171cab4a5268283232d50794664",
+          "host_input": 5732,
+          "wait": 53063,
+          "net": 157558,
+          "mxm_slots": 525568,
+          "vxm_slots": 280120,
+          "frames": 534,
+          "batch": true,
+          "simultaneous": 57761,
+          "net_idle": 7881
+        },
+        "res1": {
+          "output": "ab5a99a1c5d956daf5d74dc1184a913ec76d0ab87cd825d101e15de9b10e97af",
+          "package": "d6e6a1e42cdaae6d7a05972283032759bd2e92c29f174b96ad6cd7e955ffe5dc",
+          "host_input": 470,
+          "wait": 0,
+          "net": 1907,
+          "mxm_slots": 0,
+          "vxm_slots": 10880,
+          "frames": 5,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 287
+        },
+        "mlp": {
+          "output": "b7fb6bc6b32c7ecf2dcbed987928f36e88f0968f4a7915adba0248d7d4e9376e",
+          "package": "9a97dc41cf23412672c0b3c8024236e30b9db018a847aea3c2429a272fe4349b",
+          "host_input": 823,
+          "wait": 0,
+          "net": 6877,
+          "mxm_slots": 0,
+          "vxm_slots": 43293,
+          "frames": 21,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 2025
+        },
+        "ffn": {
+          "output": "420a8fada2aba51e560cdf363071f6b31603417259d10d524a1bb9a962f5da98",
+          "package": "08dee1bebb576a03a3501214e3118891487f3195c39d0c2baaf3f608f41a3762",
+          "host_input": 7191,
+          "wait": 63272,
+          "net": 187331,
+          "mxm_slots": 734400,
+          "vxm_slots": 117120,
+          "frames": 71,
+          "batch": true,
+          "simultaneous": 17864,
+          "net_idle": 1913
+        },
+        "res2": {
+          "output": "eb2e58f43793459611858a21d0855b96bb108271faf618c86e03547de8953747",
+          "package": "fa0df4b6974e641d98a4dfbaedd0d043ba123846d8a1b0cff765869dc0ef27ce",
+          "host_input": 349,
+          "wait": 0,
+          "net": 2211,
+          "mxm_slots": 0,
+          "vxm_slots": 10880,
+          "frames": 17,
+          "batch": true,
+          "simultaneous": 0,
+          "net_idle": 729
+        }
+      },
+      "bf16": {
+        "res1": {
+          "elements": 1720320,
+          "bit_errors": 1061198,
+          "max_abs": 4.0,
+          "relative_l2": 0.008648515118354336,
+          "cosine": 0.9999629404997069,
+          "outside": 654654,
+          "pass": false
+        },
+        "res2": {
+          "elements": 1720320,
+          "bit_errors": 1316801,
+          "max_abs": 128.0,
+          "relative_l2": 0.006639524423562597,
+          "cosine": 0.9999779922433439,
+          "outside": 923622,
+          "pass": false
+        }
+      },
+      "diagnostic_run": {
+        "start": "2026-12-31T05:50:33+00:00",
+        "finish": "2026-12-31T05:52:05+00:00",
+        "seconds": 92
+      }
     }
   },
   "adjacent": {
@@ -4023,14 +4176,14 @@
       "same_server": true,
       "same_packages": true
     },
-    "19_24": {
-      "all_host_input": 22297,
+    "19_23": {
+      "all_host_input": 22827,
       "all_ddr_load": 0,
       "handoff_store": 0,
-      "pure_wait": -822,
-      "diagnostic_readback": -22,
+      "pure_wait": 659,
+      "diagnostic_readback": 229,
       "net": 0,
-      "total": 21475,
+      "total": 23486,
       "by_stage_net": {
         "msa": 0,
         "attention": 0,
@@ -4041,7 +4194,27 @@
       },
       "same_runner": false,
       "same_server": true,
-      "same_packages": true
+      "same_packages": false
+    },
+    "23_24": {
+      "all_host_input": -530,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": -1481,
+      "diagnostic_readback": -251,
+      "net": 0,
+      "total": -2011,
+      "by_stage_net": {
+        "msa": 0,
+        "attention": 0,
+        "res1": 0,
+        "mlp": 0,
+        "ffn": 0,
+        "res2": 0
+      },
+      "same_runner": true,
+      "same_server": true,
+      "same_packages": false
     },
     "24_25": {
       "all_host_input": -11997,
@@ -4063,39 +4236,19 @@
       "same_server": true,
       "same_packages": false
     },
-    "25_23": {
-      "all_host_input": 12527,
+    "25_26": {
+      "all_host_input": 10044,
       "all_ddr_load": 0,
       "handoff_store": 0,
-      "pure_wait": 1128,
-      "diagnostic_readback": 473,
-      "net": 152,
-      "total": 13807,
+      "pure_wait": -350,
+      "diagnostic_readback": 542,
+      "net": 772,
+      "total": 10466,
       "by_stage_net": {
-        "msa": 12,
+        "msa": 1137,
         "attention": 0,
         "res1": -5,
-        "mlp": 145,
-        "ffn": 0,
-        "res2": 0
-      },
-      "same_runner": true,
-      "same_server": true,
-      "same_packages": false
-    },
-    "23_26": {
-      "all_host_input": -2483,
-      "all_ddr_load": 0,
-      "handoff_store": 0,
-      "pure_wait": -1478,
-      "diagnostic_readback": 69,
-      "net": 620,
-      "total": -3341,
-      "by_stage_net": {
-        "msa": 1125,
-        "attention": 0,
-        "res1": 0,
-        "mlp": -505,
+        "mlp": -360,
         "ffn": 0,
         "res2": 0
       },
@@ -4302,21 +4455,41 @@
       "same_runner": true,
       "same_server": true,
       "same_packages": false
+    },
+    "149_151": {
+      "all_host_input": 798,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": -457,
+      "diagnostic_readback": -30,
+      "net": 1011,
+      "total": 1352,
+      "by_stage_net": {
+        "msa": 502,
+        "attention": 0,
+        "res1": 0,
+        "mlp": 509,
+        "ffn": 0,
+        "res2": 0
+      },
+      "same_runner": true,
+      "same_server": true,
+      "same_packages": false
     }
   },
   "overall": {
-    "all_host_input": 161976,
+    "all_host_input": 162774,
     "all_ddr_load": 130218,
     "handoff_store": 204449,
-    "pure_wait": 37339,
-    "diagnostic_readback": -8853,
-    "net": 72486,
-    "total": 606468,
+    "pure_wait": 36882,
+    "diagnostic_readback": -8883,
+    "net": 73497,
+    "total": 607820,
     "by_stage_net": {
-      "msa": 30590,
+      "msa": 31092,
       "attention": 2653,
       "res1": 4509,
-      "mlp": 30574,
+      "mlp": 31083,
       "ffn": 0,
       "res2": 4160
     },
@@ -4326,18 +4499,18 @@
   },
   "matched_runtime": {
     "138": {
-      "all_host_input": 191,
+      "all_host_input": 989,
       "all_ddr_load": 0,
       "handoff_store": 0,
-      "pure_wait": -1200,
-      "diagnostic_readback": -148,
-      "net": 2738,
-      "total": 1729,
+      "pure_wait": -1657,
+      "diagnostic_readback": -178,
+      "net": 3749,
+      "total": 3081,
       "by_stage_net": {
-        "msa": 60,
+        "msa": 562,
         "attention": 2054,
         "res1": 48,
-        "mlp": 247,
+        "mlp": 756,
         "ffn": 0,
         "res2": 329
       },
@@ -4346,18 +4519,18 @@
       "same_packages": false
     },
     "143": {
-      "all_host_input": 191,
+      "all_host_input": 989,
       "all_ddr_load": 0,
       "handoff_store": 0,
-      "pure_wait": 832,
-      "diagnostic_readback": -148,
-      "net": 706,
-      "total": 1729,
+      "pure_wait": 375,
+      "diagnostic_readback": -178,
+      "net": 1717,
+      "total": 3081,
       "by_stage_net": {
-        "msa": 60,
+        "msa": 562,
         "attention": 22,
         "res1": 48,
-        "mlp": 247,
+        "mlp": 756,
         "ffn": 0,
         "res2": 329
       },
@@ -4366,20 +4539,40 @@
       "same_packages": false
     },
     "146": {
-      "all_host_input": -316,
+      "all_host_input": 482,
       "all_ddr_load": 0,
       "handoff_store": 0,
-      "pure_wait": 198,
-      "diagnostic_readback": 56,
-      "net": 684,
-      "total": 566,
+      "pure_wait": -259,
+      "diagnostic_readback": 26,
+      "net": 1695,
+      "total": 1918,
       "by_stage_net": {
-        "msa": 60,
+        "msa": 562,
         "attention": 0,
         "res1": 48,
-        "mlp": 247,
+        "mlp": 756,
         "ffn": 0,
         "res2": 329
+      },
+      "same_runner": true,
+      "same_server": true,
+      "same_packages": false
+    },
+    "149": {
+      "all_host_input": 798,
+      "all_ddr_load": 0,
+      "handoff_store": 0,
+      "pure_wait": -457,
+      "diagnostic_readback": -30,
+      "net": 1011,
+      "total": 1352,
+      "by_stage_net": {
+        "msa": 502,
+        "attention": 0,
+        "res1": 0,
+        "mlp": 509,
+        "ffn": 0,
+        "res2": 0
       },
       "same_runner": true,
       "same_server": true,

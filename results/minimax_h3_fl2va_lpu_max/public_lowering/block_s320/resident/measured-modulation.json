@@ -1,5 +1,5 @@
 {
-  "measured": "16db85fd22c5b36f1550c829b4bc2aba4e1febfdf176e57fb6a86ecc26bd8def",
+  "measured": "31e21d32b74f340f182302d3271c0ef78a9b55d3ed0f2081c72a13cf136ae05b",
   "sequence": [
     32,
     32,
@@ -20,22 +20,22 @@
         "input": 8852,
         "host_input": 8852,
         "ddr_load": 0,
-        "invocation": 7370,
-        "ready": 16222,
+        "invocation": 6868,
+        "ready": 15720,
         "store": 0,
-        "end": 16222,
+        "end": 15720,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 7370,
+        "net": 6868,
         "mxm_slots": 0,
         "vxm_slots": 43293,
         "mxm_ticks": 0,
         "vxm_ticks": 4846,
-        "vxm_busy": 5676,
+        "vxm_busy": 5499,
         "simultaneous": 0,
-        "net_idle": 2524,
-        "sxm_ticks": 4404
+        "net_idle": 2022,
+        "sxm_ticks": 4438
       },
       "packing": {
         "groups": {
@@ -57,13 +57,13 @@
         "W": 2240
       },
       "timing": {
-        "input": 338,
-        "host_input": 338,
+        "input": 470,
+        "host_input": 470,
         "ddr_load": 0,
         "invocation": 1907,
-        "ready": 2245,
+        "ready": 2377,
         "store": 0,
-        "end": 2245,
+        "end": 2377,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
@@ -97,25 +97,25 @@
         "W": 8960
       },
       "timing": {
-        "input": 818,
-        "host_input": 818,
+        "input": 823,
+        "host_input": 823,
         "ddr_load": 0,
-        "invocation": 7386,
-        "ready": 8204,
+        "invocation": 6877,
+        "ready": 7700,
         "store": 0,
-        "end": 8204,
+        "end": 7700,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
-        "net": 7386,
+        "net": 6877,
         "mxm_slots": 0,
         "vxm_slots": 43293,
         "mxm_ticks": 0,
         "vxm_ticks": 4852,
-        "vxm_busy": 5682,
+        "vxm_busy": 5506,
         "simultaneous": 0,
-        "net_idle": 2534,
-        "sxm_ticks": 4428
+        "net_idle": 2025,
+        "sxm_ticks": 4444
       },
       "packing": {
         "groups": {
@@ -137,13 +137,13 @@
         "E": 3200
       },
       "timing": {
-        "input": 465,
-        "host_input": 465,
+        "input": 349,
+        "host_input": 349,
         "ddr_load": 0,
         "invocation": 2211,
-        "ready": 2676,
-        "store": 34704,
-        "end": 37380,
+        "ready": 2560,
+        "store": 34734,
+        "end": 37294,
         "pure_wait": 0,
         "page_wait_with_arithmetic": 0,
         "holds": 0,
